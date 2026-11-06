@@ -50,6 +50,11 @@
     containing a NUL byte, which the fix for #1124 missed.
     (Cuihtlauac Alvarado, #1154, #1155)
 
+  * Lwt_mvar.put: a canceled put could still put its value in the mvar, when a
+    callback of the same Lwt.cancel took the value of the mvar first. With an
+    mvar used as a lock, a timeout on two jobs could leave the lock taken
+    forever. (Vincent Balat, #1170)
+
 ===== 6.1.3 =====
 
 ====== Changes ======
