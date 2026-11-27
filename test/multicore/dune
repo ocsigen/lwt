@@ -1,0 +1,72 @@
+; Two loops on two domains exchanging work through Lwt_multicore. OCaml 5 only,
+; like the library itself.
+
+(test
+ (name loop_post)
+ (package lwt_multicore)
+ (modules loop_post)
+ (build_if
+  (>= %{ocaml_version} "5.0"))
+ (libraries lwt.unix lwt_multicore))
+
+; call runs a function on another loop: value, exception, rejection, a target
+; that leaves before or after f runs, a runtime exception, cancellation before
+; and after f runs, our own loop.
+
+(test
+ (name call)
+ (package lwt_multicore)
+ (modules call)
+ (build_if
+  (>= %{ocaml_version} "5.0"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; Work that reposts itself to its own loop does not keep the loop to itself.
+
+(test
+ (name drain_bound)
+ (package lwt_multicore)
+ (modules drain_bound)
+ (build_if
+  (>= %{ocaml_version} "5.0"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; Work posted after work that ends the loop runs at the next run.
+
+(test
+ (name drain_exception)
+ (package lwt_multicore)
+ (modules drain_exception)
+ (build_if
+  (>= %{ocaml_version} "5.0"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; A batch of notifications cut short by an exception.
+
+(test
+ (name inbox_fatal_batch)
+ (package lwt_multicore)
+ (modules inbox_fatal_batch)
+ (build_if
+  (>= %{ocaml_version} "5.0"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; The inbox after Lwt_unix.fork.
+
+(test
+ (name fork_inbox)
+ (package lwt_multicore)
+ (modules fork_inbox)
+ (build_if
+  (>= %{ocaml_version} "5.0"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
