@@ -1,8 +1,8 @@
 (* This file is part of Lwt, released under the MIT license. See LICENSE.md for
    details, or visit https://github.com/ocsigen/lwt/blob/master/LICENSE.md. *)
 
-(* A loop that stops itself: its loop ends, and a later stop from another
-   domain joins its domain. Needs other domains, hence OCaml 5. *)
+(* A loop or a service that stops itself: its loop ends, and a later stop from
+   another domain joins its domain. Needs other domains, hence OCaml 5. *)
 
 let failures = ref 0
 
@@ -44,5 +44,30 @@ let () =
   Loop.post (Loop.handle s) (fun () -> Lwt.async (fun () -> Loop.stop s));
   check "a loop stopped by its own posted work is joined"
     (outcome (Loop.stop s) = Some (Ok ()));
+  (* A service whose handler stops it: the request that does so must not wait
+     for [stop], which waits for the requests in flight, its own included. *)
+  let svc = ref None in
+  let service =
+    Service.create
+      ~init:(fun () -> Lwt.return_unit)
+      (fun () req ->
+         if req = 0
+         then
+           Lwt.async (fun () ->
+             match !svc with
+             | Some svc -> Service.stop svc
+             | None -> Lwt.return_unit);
+         Lwt.return (req + 1))
+  in
+  svc := Some service;
+  check "a request is answered" (outcome (Service.call service 1) = Some (Ok 2));
+  check "the request that stops the service is answered"
+    (outcome (Service.call service 0) = Some (Ok 1));
+  check "the service is stopped"
+    (match outcome (Service.call service 2) with
+    | Some (Error Stopped) -> true
+    | _ -> false);
+  check "a later stop from another domain joins it"
+    (outcome (Service.stop service) = Some (Ok ()));
   if !failures > 0 then exit 1;
   print_endline "self stop: ok"
