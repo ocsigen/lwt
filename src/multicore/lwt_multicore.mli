@@ -22,13 +22,16 @@ exception Loop_retired
     A domain whose first use of Lwt is in a [Domain.at_exit] callback gets a
     loop that is never retired: OCaml does not run the exit callbacks
     registered while the domain exits, and the retirement is one of them.
-    Work posted to that loop later is accepted and never runs. Use Lwt on the
-    domain before it exits, for instance with {!Loop.self}.
+    Work posted to that loop later is accepted and never runs, and a resource
+    given to one of its waiters stays there. Use Lwt on the domain before it
+    exits, for instance with {!Loop.self}.
 
     A loop can still run after it is retired, in a [Domain.at_exit] callback,
     but other domains cannot reach it. So a wait started there fails with this
-    exception, instead of waiting forever (awaiting an already-resolved
-    {!Ivar.t} still succeeds). *)
+    exception, instead of waiting forever (an operation satisfied at once,
+    such as locking a free mutex or awaiting an already-resolved {!Ivar.t},
+    still succeeds). A wait started before the retirement is not affected: it
+    stays pending if what it waits for is given to the retired loop. *)
 
 module Loop : sig
   type t
@@ -246,3 +249,141 @@ val adopt : 'a Lwt.t -> 'a Lwt.t
     Returns [p] itself when it is already resolved, or already ours. Like the
     other Lwt functions, call it from the thread that runs the loop of its
     domain. *)
+
+(** {2 Mutual exclusion, conditions, counting}
+
+    These are shared versions of {!Lwt_mutex}, {!Lwt_condition} and a
+    counting semaphore. Their functions return normal local promises.
+
+    Use them only for what is shared between domains. For the rest, use
+    {!Lwt_mutex} and the others. They are cheaper, and the ownership check
+    makes sure that they stay on their domain.
+
+    A resource given to a waiter whose loop is retired before it takes it is
+    given back. It goes to the next waiter, or back to the mutex or the
+    semaphore if nobody waits.
+
+    A resource given to a waiter whose loop is alive but not running waits
+    for that loop to run again, as the work posted to it does. The loop of the
+    main domain is never retired, so a wait that it leaves pending when its
+    last {!Lwt_main.run} returns keeps what it is given: for example, an
+    [Lwt.async] task still waiting for a mutex when the main promise is
+    resolved. The other domains then wait for that mutex forever, and joining
+    them hangs. Cancel such waits before leaving the loop for good. Canceling
+    a wait whose promise is still pending gives back what was given to it,
+    even when no loop runs. *)
+
+module Mutex : sig
+  type t
+  (** A mutex that several loops can use. An {!Lwt_mutex.t} belongs to one
+      loop and refuses the others. This one can be shared.
+
+      If a domain terminates while its loop holds the mutex, the mutex stays
+      locked. Use {!with_lock}, and do not let a domain terminate while it
+      holds the lock.
+
+      For a critical section that does not wait for a promise, a
+      [Stdlib.Mutex] is cheaper, and correct across domains. This one is for
+      sections that wait. *)
+
+  val create : unit -> t
+
+  val lock : t -> unit Lwt.t
+  (** Waits until the mutex is free, and takes it. The promise is local and
+      can be canceled. Canceling it removes the request. If the mutex was
+      already given to this call, while the promise is still pending, it goes
+      to the next waiter, or is unlocked if there is none, so it is not lost.
+
+      Once the promise is resolved, canceling it does nothing, as for any
+      promise: the caller holds the mutex. A request is resolved at once when
+      the mutex is free, and when its own loop unlocks it. So, as with
+      {!Lwt_mutex}, [Lwt.pick] over requests for several mutexes can leave
+      the mutex of a loser locked, if two requests are resolved before [pick]
+      cancels the losers: look at the state of each request after [pick] to
+      unlock it. A mutex unlocked by another domain is given to the loop at
+      its next iteration, one request at a time, so the cancellation by
+      [pick] comes first, and the mutex goes on. *)
+
+  val try_lock : t -> bool
+  (** Takes the mutex if it is free, and returns [true]. Returns [false] at
+      once if it is not. It does not wait, and needs no loop. *)
+
+  val unlock : t -> unit
+  (** Unlocks the mutex. If loops are waiting, the mutex goes directly to the
+      first one, so that nobody else can take it first. Does nothing if the
+      mutex is not locked. It can be called from any domain, not only from
+      the one that locked it. As with {!Lwt_mutex}, the caller must unlock
+      only a mutex that it holds. *)
+
+  val with_lock : t -> (unit -> 'a Lwt.t) -> 'a Lwt.t
+  (** [with_lock t f] locks, runs [f], and unlocks whatever [f] does, including
+      raising or being canceled. *)
+
+  val is_locked : t -> bool
+  (** A snapshot, which may be out of date. Use it for reporting, not for
+      decisions. *)
+
+  val is_empty : t -> bool
+  (** Whether no loop is waiting for the mutex, as {!Lwt_mutex.is_empty}. A
+      snapshot. *)
+end
+
+module Semaphore : sig
+  type t
+  (** A counting semaphore. Use it to limit a global resource across loops:
+      give each loop its own pool of connections, and use one shared
+      semaphore to limit the total. *)
+
+  val create : int -> t
+  (** [create n] starts with [n] units available.
+
+      @raise Invalid_argument if [n] is negative. *)
+
+  val available : t -> int
+  (** A snapshot. *)
+
+  val acquire : t -> unit Lwt.t
+  (** Takes one unit, and waits if none is free. It can be canceled. As with
+      {!Mutex.lock}, a unit already given to a waiter canceled while its
+      promise is still pending is not lost, and a resolved promise holds its
+      unit even if it is canceled. *)
+
+  val try_acquire : t -> bool
+  (** Takes one unit if one is free, and returns [true]. Returns [false] at
+      once otherwise. It does not wait, and needs no loop. *)
+
+  val release : t -> unit
+  (** Returns one unit, handing it to the first waiting loop if there is one. *)
+
+  val with_acquire : t -> (unit -> 'a Lwt.t) -> 'a Lwt.t
+  (** [with_acquire t f] takes one unit, runs [f], and always gives the unit
+      back. *)
+end
+
+module Condition : sig
+  type 'a t
+  (** A condition variable carrying a value, as {!Lwt_condition} does. *)
+
+  val create : unit -> 'a t
+
+  val wait : mutex:Mutex.t -> 'a t -> 'a Lwt.t
+  (** Waits for a signal. [mutex] must be locked by the caller. It is unlocked
+      while waiting, and locked again before the promise is resolved (even if
+      the wait is canceled or woken by {!broadcast_exn}).
+
+      Check the condition and call [wait] under the same mutex, and signal
+      under it too. Unlike in {!Lwt_condition}, the mutex is mandatory:
+      another domain runs at the same time, so a signal sent between the check
+      and the wait would otherwise be lost. *)
+
+  val signal : 'a t -> 'a -> unit
+  (** Wakes one waiting loop, if any. If the wait of that loop was canceled
+      meanwhile, the signal goes to the next one. A value nobody is waiting
+      for is dropped, as in {!Lwt_condition}. *)
+
+  val broadcast : 'a t -> 'a -> unit
+  (** Wakes every waiting loop, each on its own domain. *)
+
+  val broadcast_exn : 'a t -> exn -> unit
+  (** Wakes every waiting loop with a rejection, each on its own domain. *)
+end

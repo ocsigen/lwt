@@ -55,12 +55,45 @@
   (<> %{os_type} "Win32"))
  (libraries lwt.unix lwt_multicore))
 
+(test
+ (name sync)
+ (package lwt_multicore)
+ (modules sync)
+ (build_if
+  (>= %{ocaml_version} "5.0"))
+ (libraries lwt.unix lwt_multicore))
+
 ; An exit hook of a spawned domain that waits for another domain.
 
 (test
  (name exit_hook_wait)
  (package lwt_multicore)
  (modules exit_hook_wait)
+ (build_if
+  (>= %{ocaml_version} "5.0"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; A lock handed to a loop that leaves before running it comes back.
+
+(test
+ (name departed_loop)
+ (package lwt_multicore)
+ (modules departed_loop)
+ (build_if
+  (>= %{ocaml_version} "5.0"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; A resource handed to a waiter of a loop that is not running waits for that
+; loop: it moves on when the loop runs again, or when the wait is canceled.
+
+(test
+ (name idle_loop)
+ (package lwt_multicore)
+ (modules idle_loop)
  (build_if
   (>= %{ocaml_version} "5.0"))
  (enabled_if
@@ -79,12 +112,49 @@
   (<> %{os_type} "Win32"))
  (libraries lwt.unix lwt_multicore))
 
+; Many waiters canceled in a row: must be linear, and leave nothing behind.
+
+(test
+ (name cancel_storm)
+ (package lwt_multicore)
+ (modules cancel_storm)
+ (build_if
+  (>= %{ocaml_version} "5.0"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; A holder and a waiter canceled together: what the waiter was served goes
+; back.
+
+(test
+ (name cancel_together)
+ (package lwt_multicore)
+ (modules cancel_together)
+ (build_if
+  (>= %{ocaml_version} "5.0"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
 ; Work that reposts itself to its own loop does not keep the loop to itself.
 
 (test
  (name drain_bound)
  (package lwt_multicore)
  (modules drain_bound)
+ (build_if
+  (>= %{ocaml_version} "5.0"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; A lock given back at retirement skips the other waiters of that loop.
+
+(test
+ (name retired_handover)
+ (package lwt_multicore)
+ (modules retired_handover)
  (build_if
   (>= %{ocaml_version} "5.0"))
  (enabled_if
@@ -158,6 +228,18 @@
  (name ivar_try)
  (package lwt_multicore)
  (modules ivar_try)
+ (build_if
+  (>= %{ocaml_version} "5.0"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; Condition.wait with its mutex, and Semaphore.with_acquire.
+
+(test
+ (name condition_mutex)
+ (package lwt_multicore)
+ (modules condition_mutex)
  (build_if
   (>= %{ocaml_version} "5.0"))
  (enabled_if
