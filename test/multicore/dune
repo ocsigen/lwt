@@ -79,6 +79,16 @@
   (>= %{ocaml_version} "5.2"))
  (libraries lwt.unix lwt_multicore))
 
+; A program in the style of the examples of the documentation.
+
+(test
+ (name example)
+ (package lwt_multicore)
+ (modules example)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (libraries lwt.unix lwt_multicore))
+
 ; An exit hook that stops a service: the process must exit.
 
 (test

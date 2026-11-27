@@ -6,7 +6,108 @@
     A pending Lwt promise belongs to the loop that created it. Using it from
     another domain raises {!Lwt.Domain_crossing}. This keeps loops on
     different domains safe, but they need another way to talk to each other.
-    This module gives one. *)
+    This module gives one.
+
+    {2 How it works}
+
+    Every function here that waits returns a normal local promise, resolved
+    by the calling loop. Only data goes to another domain, with the wake-up
+    that carries it. This data can be a function, as with {!Loop.post}. Code
+    that uses a shared value looks like normal Lwt code. Only the type of the
+    value, such as {!Mutex.t}, shows that it is shared.
+
+    The functions that wait need a loop on the calling domain, to resolve
+    their promise. Each value also has functions that do not wait, such as
+    {!Ivar.resolve}, {!Mutex.try_lock} or {!Channel.try_push}. A domain
+    without a loop can use those. They can be called from any thread. A
+    waiter of the calling domain is resolved at once if the caller is the
+    thread that created the waiter, and that thread runs the loop of the
+    domain, or no loop runs there. In the second case, the caller should be
+    the only thread that uses Lwt on that domain. Otherwise, the waiter is
+    woken through the inbox of its loop.
+
+    They cannot be called from a signal handler or a finaliser ([Gc.finalise]
+    and the like): these values are guarded by [Stdlib.Mutex], and a handler
+    or finaliser that runs while its thread is inside one of these functions
+    would lock that mutex a second time. React to a signal with
+    {!Lwt_unix.on_signal} instead, which runs the handler from the loop.
+
+    A domain without a loop can still call a {!Service} or {!Workers}, and
+    wait for the answer with {!Lwt_main.run}, which runs a loop for that
+    time.
+
+    {2 What this module does not do}
+
+    It does not make Lwt's containers safe across domains. {!Lwt_stream},
+    {!Lwt_pool}, {!Lwt_mvar} and the others still belong to one domain. A
+    pool of Lwt resources cannot be shared, because a connection belongs to
+    the loop that opened it. Give each loop its own pool, and use a
+    {!Semaphore} to limit the total.
+
+    {2 What can go to another domain}
+
+    Plain data can go to another domain. A resource that is not an Lwt value
+    can go too, if you stop using it. Lwt values cannot.
+
+    So send strings, records, immutable structures, or a resource that you no
+    longer use. Do not send a promise, an {!Lwt_io.channel}, an
+    {!Lwt_unix.file_descr}, an {!Lwt_mutex.t}, an {!Lwt_stream.t} or an
+    {!Lwt_pool.t}. Each of them belongs to the loop that made it, and using it
+    on another domain raises {!Lwt.Domain_crossing}. For a promise created by
+    code that you cannot change, use {!adopt}.
+
+    The types do not check this. The ownership check does, at run time.
+
+    {2 Examples}
+
+    The simplest design is one domain per core, each with its own listening
+    socket and its own loop. It needs no communication at all, and it is
+    probably the first design to try. Here, [serve] stands for a function of
+    your own that opens a socket and serves it:
+
+    {[
+      let main () =
+        let rec run n =
+          if n = 0 then serve ()
+          else
+            Lwt_multicore.Loop.with_loop (fun loop ->
+                Lwt.join [Lwt_multicore.Loop.call loop serve; run (n - 1)])
+        in
+        Lwt_main.run (run (Domain.recommended_domain_count () - 1))
+    ]}
+
+    When work has to move between domains, the code looks like this
+    ([open_db], [close_db], [Db.find], [parse], [respond] and [hash] stand for
+    code of your own, and [serve] now takes the request handler):
+
+    {[
+      open Lwt.Syntax
+
+      (* A request handler. It runs on the loop that accepted the request,
+         and looks like normal Lwt code. *)
+      let handle db workers request =
+        let* key = parse request in
+        let* value = Lwt_multicore.Service.call db key in
+        let* digest = Lwt_multicore.Workers.detach workers hash value in
+        respond digest
+
+      let main () =
+        Lwt_main.run
+          ((* Domains for the expensive part. *)
+           Lwt_multicore.Workers.with_workers @@ fun workers ->
+           (* One domain owns a database connection, which it opens and
+              closes itself. The other domains send it requests. *)
+           Lwt_multicore.Service.with_service ~init:open_db ~dispose:close_db
+             (fun conn key -> Db.find conn key)
+           @@ fun db -> serve (handle db workers))
+    ]}
+
+    All the promises in this code are local. Only a key, a value, a digest
+    and the function [hash] go to another domain.
+
+    Do not open this module: its [Mutex], [Condition] and [Semaphore] would
+    hide the modules of the same names in [Stdlib]. Use a short alias, such as
+    [module M = Lwt_multicore], instead. *)
 
 (** {2 Loops} *)
 
