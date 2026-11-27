@@ -398,6 +398,9 @@ let wake_with w ~resolve ~on_dead =
       with Loop_retired -> give_back ()
   end
 
+let wake w v ~on_dead =
+  wake_with w ~resolve:(fun r -> Lwt.wakeup_later r v) ~on_dead
+
 (* The other half of the race, run by the waiter's promise when it is canceled,
    on its own domain. [withdraw] takes [w] out of its queue, under the lock. *)
 let cancel_waiter w ~withdraw =
@@ -429,6 +432,19 @@ type 'a queue = {mutable front : 'a list; mutable back : 'a list}
 
 let queue_create () = {front = []; back = []}
 let queue_push q x = q.back <- x :: q.back
+
+let rec queue_pop q =
+  match q.front with
+  | x :: rest ->
+      q.front <- rest;
+      Some x
+  | [] -> (
+    match q.back with
+    | [] -> None
+    | back ->
+        q.front <- List.rev back;
+        q.back <- [];
+        queue_pop q)
 
 (* Empties the queue in constant time, handing the two lists to the caller, who
    assembles them outside the lock. *)
@@ -462,6 +478,17 @@ let waiters_push ws w =
   w.w_epoch <- ws.epoch;
   queue_push ws.wq w;
   ws.live <- ws.live + 1
+
+let rec waiters_pop ws =
+  match queue_pop ws.wq with
+  | None -> None
+  | Some w when w.w_withdrawn ->
+      ws.withdrawn <- ws.withdrawn - 1;
+      waiters_pop ws
+  | Some w ->
+      w.w_epoch <- -1;
+      ws.live <- ws.live - 1;
+      Some w
 
 let waiters_withdraw ws w =
   if w.w_epoch = ws.epoch && not w.w_withdrawn
@@ -793,4 +820,206 @@ module Loop = struct
   let with_loop f =
     let s = spawn () in
     Lwt.finalize (fun () -> f (handle s)) (fun () -> Lwt.no_cancel (stop s))
+end
+
+(* +-----------------------------------------------------------------+
+   | Mutual exclusion, conditions, counting                          |
+   +-----------------------------------------------------------------+ *)
+
+(* The three below keep their state under an ordinary mutex, and their waiters
+   in a queue. A served waiter that turns out to be canceled hands the
+   resource back through the release path (see [wake]). Each hand-back
+   consumes one waiter, so the chain of hand-backs terminates. *)
+
+module Mutex = struct
+  type t = {guard : Stdlib.Mutex.t; mutable held : bool; waiters : unit waiters}
+
+  let create () =
+    {guard = Stdlib.Mutex.create (); held = false; waiters = waiters_create ()}
+
+  let is_locked t =
+    Stdlib.Mutex.lock t.guard;
+    let held = t.held in
+    Stdlib.Mutex.unlock t.guard;
+    held
+
+  let is_empty t =
+    Stdlib.Mutex.lock t.guard;
+    let empty = t.waiters.live = 0 in
+    Stdlib.Mutex.unlock t.guard;
+    empty
+
+  let try_lock t =
+    Stdlib.Mutex.lock t.guard;
+    let free = not t.held in
+    if free then t.held <- true;
+    Stdlib.Mutex.unlock t.guard;
+    free
+
+  (* Hands the lock to the next live waiter, or releases it. Also the path taken
+     when a served waiter turns out to have been canceled. *)
+  let rec hand_over t =
+    Stdlib.Mutex.lock t.guard;
+    match waiters_pop t.waiters with
+    | None ->
+        t.held <- false;
+        Stdlib.Mutex.unlock t.guard
+    | Some w ->
+        (* The lock stays held and passes to [w] without becoming free, so that
+           no third party can jump the queue. *)
+        Stdlib.Mutex.unlock t.guard;
+        wake w () ~on_dead:(fun () -> hand_over t)
+
+  let unlock t =
+    Stdlib.Mutex.lock t.guard;
+    if not t.held
+    then Stdlib.Mutex.unlock t.guard
+    else begin
+      Stdlib.Mutex.unlock t.guard;
+      hand_over t
+    end
+
+  (* The fast path allocates nothing. A waiter is made only when needed,
+     outside the lock, and the test is made again with it in hand. The other
+     waits of this module have the same shape. *)
+  let lock t =
+    let rec attempt waiter =
+      Stdlib.Mutex.lock t.guard;
+      if not t.held
+      then begin
+        t.held <- true;
+        Stdlib.Mutex.unlock t.guard;
+        Lwt.return_unit
+      end
+      else
+        match waiter with
+        | None ->
+            Stdlib.Mutex.unlock t.guard;
+            with_new_waiter attempt
+        | Some w ->
+            waiters_push t.waiters w;
+            Stdlib.Mutex.unlock t.guard;
+            on_cancel_withdraw w ~withdraw:(fun () ->
+              Stdlib.Mutex.lock t.guard;
+              waiters_withdraw t.waiters w;
+              Stdlib.Mutex.unlock t.guard);
+            w.w_promise
+    in
+    attempt None
+
+  let with_lock t f =
+    Lwt.bind (lock t) (fun () ->
+      Lwt.finalize f (fun () -> unlock t; Lwt.return_unit))
+end
+
+module Semaphore = struct
+  type t = {guard : Stdlib.Mutex.t; mutable count : int; waiters : unit waiters}
+
+  let create count =
+    if count < 0 then invalid_arg "Lwt_multicore.Semaphore.create";
+    {guard = Stdlib.Mutex.create (); count; waiters = waiters_create ()}
+
+  let available t =
+    Stdlib.Mutex.lock t.guard;
+    let count = t.count in
+    Stdlib.Mutex.unlock t.guard;
+    count
+
+  let try_acquire t =
+    Stdlib.Mutex.lock t.guard;
+    let available = t.count > 0 in
+    if available then t.count <- t.count - 1;
+    Stdlib.Mutex.unlock t.guard;
+    available
+
+  (* Gives the unit to the next live waiter, or puts it back in the count. *)
+  let rec release t =
+    Stdlib.Mutex.lock t.guard;
+    match waiters_pop t.waiters with
+    | None ->
+        t.count <- t.count + 1;
+        Stdlib.Mutex.unlock t.guard
+    | Some w ->
+        Stdlib.Mutex.unlock t.guard;
+        wake w () ~on_dead:(fun () -> release t)
+
+  let acquire t =
+    let rec attempt waiter =
+      Stdlib.Mutex.lock t.guard;
+      if t.count > 0
+      then begin
+        t.count <- t.count - 1;
+        Stdlib.Mutex.unlock t.guard;
+        Lwt.return_unit
+      end
+      else
+        match waiter with
+        | None ->
+            Stdlib.Mutex.unlock t.guard;
+            with_new_waiter attempt
+        | Some w ->
+            waiters_push t.waiters w;
+            Stdlib.Mutex.unlock t.guard;
+            on_cancel_withdraw w ~withdraw:(fun () ->
+              Stdlib.Mutex.lock t.guard;
+              waiters_withdraw t.waiters w;
+              Stdlib.Mutex.unlock t.guard);
+            w.w_promise
+    in
+    attempt None
+
+  let with_acquire t f =
+    Lwt.bind (acquire t) (fun () ->
+      Lwt.finalize f (fun () -> release t; Lwt.return_unit))
+end
+
+module Condition = struct
+  type 'a t = {guard : Stdlib.Mutex.t; waiters : 'a waiters}
+
+  let create () = {guard = Stdlib.Mutex.create (); waiters = waiters_create ()}
+
+  (* A signal holds no resource: with no live waiter, the value is dropped,
+     as in [Lwt_condition]. *)
+  let rec signal t v =
+    Stdlib.Mutex.lock t.guard;
+    let w = waiters_pop t.waiters in
+    Stdlib.Mutex.unlock t.guard;
+    match w with
+    | None -> ()
+    | Some w -> wake w v ~on_dead:(fun () -> signal t v)
+
+  let broadcast t v =
+    Stdlib.Mutex.lock t.guard;
+    let taken = waiters_take_all t.waiters in
+    Stdlib.Mutex.unlock t.guard;
+    iter_all (fun w -> wake w v ~on_dead:no_give_back) (waiters_assemble taken)
+
+  let broadcast_exn t exn =
+    Stdlib.Mutex.lock t.guard;
+    let taken = waiters_take_all t.waiters in
+    Stdlib.Mutex.unlock t.guard;
+    iter_all
+      (fun w ->
+         wake_with w
+           ~resolve:(fun r -> Lwt.wakeup_later_exn r exn)
+           ~on_dead:no_give_back)
+      (waiters_assemble taken)
+
+  let wait ~mutex t =
+    match new_waiter () with
+    | exception (Loop_retired as exn) -> Lwt.fail exn
+    | w ->
+        Stdlib.Mutex.lock t.guard;
+        waiters_push t.waiters w;
+        Stdlib.Mutex.unlock t.guard;
+        on_cancel_withdraw w ~withdraw:(fun () ->
+          Stdlib.Mutex.lock t.guard;
+          waiters_withdraw t.waiters w;
+          Stdlib.Mutex.unlock t.guard);
+        (* Release the mutex while waiting, and take it again afterwards, so
+           that a signaling loop can get in. *)
+        Mutex.unlock mutex;
+        Lwt.finalize
+          (fun () -> w.w_promise)
+          (fun () -> Lwt.no_cancel (Mutex.lock mutex))
 end
