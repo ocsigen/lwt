@@ -46,6 +46,14 @@
     a library's module-level mutex or pool, which would otherwise belong to the
     main domain.
 
+  * lwt_multicore: a new optional package (OCaml >= 5) to pass work and data
+    between Lwt loops on different domains. It provides Loop (spawn, post,
+    call), Ivar (a value several loops can wait for), adopt, Mutex,
+    Semaphore, Condition, Channel, Service and Workers. Every operation that
+    waits returns a local promise. Only data and functions go to another
+    domain, never a promise. The package is separate because it depends on
+    saturn.
+
 ====== Breaking changes ======
 
   * Lwt_unix.on_signal and Lwt_unix.on_signal_full: when a handler raises, the
