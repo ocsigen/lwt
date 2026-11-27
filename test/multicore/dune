@@ -63,6 +63,14 @@
   (>= %{ocaml_version} "5.2"))
  (libraries lwt.unix lwt_multicore))
 
+(test
+ (name channel)
+ (package lwt_multicore)
+ (modules channel)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (libraries lwt.unix lwt_multicore))
+
 ; An exit hook of a spawned domain that waits for another domain.
 
 (test
@@ -137,12 +145,90 @@
   (<> %{os_type} "Win32"))
  (libraries lwt.unix lwt_multicore))
 
+; A waiter served by another domain and canceled by its own before its loop
+; runs: what it was given comes back at once, and only once.
+
+(test
+ (name handover)
+ (package lwt_multicore)
+ (modules handover)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; Lwt.pick over waits served by another domain while the loop is busy: the
+; losers are canceled first, and no item or mutex is lost. Served by their own
+; loop in one callback, a loser keeps what it got, and its state shows it.
+
+(test
+ (name pick)
+ (package lwt_multicore)
+ (modules pick)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; Producers and consumers on several domains, canceling at random, on a
+; rendezvous channel and small bounded ones: no item lost or duplicated.
+
+(test
+ (name channel_stress)
+ (package lwt_multicore)
+ (modules channel_stress)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; A producer waiting for room keeps its turn: the room freed for it is reserved
+; until it retries, and a later producer waits behind it.
+
+(test
+ (name channel_order)
+ (package lwt_multicore)
+ (modules channel_order)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; Resolving from a system thread of the waiter's own domain wakes its loop.
+
+(test
+ (name systhread)
+ (package lwt_multicore)
+ (modules systhread)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore threads.posix))
+
 ; Work that reposts itself to its own loop does not keep the loop to itself.
 
 (test
  (name drain_bound)
  (package lwt_multicore)
  (modules drain_bound)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; A domain that never runs Lwt can resolve, unlock, release and push without
+; building a loop.
+
+(test
+ (name loopless)
+ (package lwt_multicore)
+ (modules loopless)
  (build_if
   (>= %{ocaml_version} "5.2"))
  (enabled_if
@@ -228,6 +314,18 @@
  (name ivar_try)
  (package lwt_multicore)
  (modules ivar_try)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; The functions that do not wait.
+
+(test
+ (name nonblocking)
+ (package lwt_multicore)
+ (modules nonblocking)
  (build_if
   (>= %{ocaml_version} "5.2"))
  (enabled_if
