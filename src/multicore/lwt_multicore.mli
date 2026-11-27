@@ -41,9 +41,11 @@ module Loop : sig
 
   val self : unit -> t
   (** [self ()] is a handle on the loop of the calling domain. The first call
-      creates the inbox of the loop and the notification that empties it. A
-      domain that never calls it, and never waits for a value of this module,
-      pays nothing.
+      creates the inbox of the loop and the notification that empties it. When
+      a program links this module, {!Lwt_main.run} calls [self] as it starts,
+      so that the promises of the loop can be adopted. A domain that never
+      runs a loop, and never waits for a value of this module, pays
+      nothing.
 
       @raise Loop_retired if the loop of the calling domain is already
       retired. *)
@@ -209,3 +211,38 @@ module Ivar : sig
       Unlike {!await}, it does not wait, and needs no loop. Once it is [Some],
       it stays so. *)
 end
+
+(** {2 Adopting a foreign promise} *)
+
+val adopt : 'a Lwt.t -> 'a Lwt.t
+(** [adopt p] is a local promise that follows [p], which may belong to another
+    domain. You can then use {!Lwt.bind} on it as usual.
+
+    Use it for a promise that another domain created, in code that you cannot
+    change, for example a library that created it on the domain that
+    initialized it. Waiting for such a promise directly raises
+    {!Lwt.Domain_crossing}, since adding a callback to a pending promise of
+    another domain would break the list of callbacks of its owner.
+
+    [adopt] asks the owner domain to add the callback, and sends the result
+    back as data. So it costs one round trip, and the owner domain must run
+    its loop. While it does not, the promise stays pending.
+
+    [adopt] needs no setup. When a program uses this module, {!Lwt_main.run}
+    registers the loop it starts. A request for a domain whose loop has not
+    started yet waits for that loop. If the owner domain never runs a loop,
+    the promise stays pending forever. It also stays pending if the owner is
+    the main domain and has finished its last {!Lwt_main.run}, since the loop
+    of the main domain is never retired. A domain that has not called
+    {!Lwt_main.run} yet registers when it calls {!Loop.self}.
+
+    The promise is rejected with {!Loop_retired} if the domain that owns
+    [p] ran a loop and has terminated, before or after the call, or if the
+    loop of the calling domain is retired.
+
+    Canceling the local promise does not cancel [p]. If the owner had already
+    added the callback, the callback stays on [p] until [p] is resolved.
+
+    Returns [p] itself when it is already resolved, or already ours. Like the
+    other Lwt functions, call it from the thread that runs the loop of its
+    domain. *)
