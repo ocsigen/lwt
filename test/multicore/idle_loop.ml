@@ -49,5 +49,14 @@ let () =
   check "the unit waits for the loop" (Semaphore.available s = 0);
   Lwt.cancel p;
   check "a canceled request gives the unit back" (Semaphore.available s = 1);
+  (* The same for an item of a channel. *)
+  let ch = Channel.create ~capacity:1 in
+  let p = Channel.take ch in
+  on_other_domain (fun () -> ignore (Channel.try_push ch 1));
+  check "the item waits for the loop"
+    (on_other_domain (fun () -> Channel.try_take ch = `Empty));
+  Lwt.cancel p;
+  check "a canceled take gives the item back"
+    (on_other_domain (fun () -> Channel.try_take ch = `Item 1));
   if !failures > 0 then exit 1;
   print_endline "a loop that is not running: ok"
