@@ -271,7 +271,7 @@ val adopt : 'a Lwt.t -> 'a Lwt.t
     resolved. The other domains then wait for that mutex forever, and joining
     them hangs. Cancel such waits before leaving the loop for good. Canceling
     a wait whose promise is still pending gives back what was given to it,
-    even when no loop runs. *)
+    even when no loop runs. The same holds for the items of a {!Channel}. *)
 
 module Mutex : sig
   type t
@@ -386,4 +386,100 @@ module Condition : sig
 
   val broadcast_exn : 'a t -> exn -> unit
   (** Wakes every waiting loop with a rejection, each on its own domain. *)
+end
+
+(** {2 A channel between loops} *)
+
+module Channel : sig
+  (** A bounded channel between loops: many producers, many consumers, with
+      back-pressure. Use it to send work and data to another domain. Unlike
+      {!Lwt_stream}, it is not a sequence with combinators. [take] is the
+      counterpart of {!Lwt_stream.get}. To use the combinators of
+      {!Lwt_stream} on one domain, make a stream from it:
+      [Lwt_stream.from (fun () -> Channel.take ch)]. *)
+
+  exception Closed
+  (** {!push} rejects its promise with it when the channel is closed.
+      Producers that were waiting for room when the channel was closed are
+      rejected with it too. *)
+
+  type 'a t
+
+  val create : capacity:int -> 'a t
+  (** [create ~capacity] is an empty channel that holds at most [capacity]
+      items. When it is full, producers wait. [capacity] must be at least 0:
+      this module has no unbounded channel. With [capacity = 0] (rendezvous),
+      there is no buffer: {!push} waits until a consumer is ready to take the
+      item.
+
+      If an item was given to a consumer whose promise was then canceled, or
+      whose loop was retired before it took the item, the item goes back to
+      the front of the channel, even if the channel is full. The channel can
+      then hold more than [capacity] items for a while.
+
+      @raise Invalid_argument if [capacity] is negative. *)
+
+  val push : 'a t -> 'a -> unit Lwt.t
+  (** Adds an item. Waits while the channel is full (or, for [capacity = 0],
+      until a consumer waits to take it), which is the back-pressure.
+
+      Waiting producers get room in the order in which they started to wait.
+      Free room is kept for the first one, even if its loop has not run yet,
+      so a newcomer cannot take it first. The item goes in when the producer
+      uses that room, on its own loop. So items from different producers may
+      not be exactly in the order in which the producers started to wait.
+      With [capacity = 0], the room is a waiting consumer: if that consumer is
+      canceled before the producer uses it, the producer waits again, behind
+      the producers that are already waiting.
+
+      Canceling the wait is safe, since the producer has not given anything
+      yet. If room was already kept for it, that room goes to the next
+      producer, or becomes free if there is none.
+
+      The promise is rejected with {!Closed} if the channel is closed. *)
+
+  val try_push : 'a t -> 'a -> [`Ok | `Full | `Closed]
+  (** Adds an item if there is room (or a waiting consumer, including when
+      [capacity = 0]), and returns [`Ok]. Returns [`Full] at once if the
+      channel is full, and [`Closed] if it is closed. It does not wait, never
+      raises, and needs no loop. *)
+
+  val take : 'a t -> 'a option Lwt.t
+  (** Takes the next item, and waits if there is none. [None] means that the
+      channel is closed and empty, so a consumer does not wait forever.
+
+      Canceling is safe while the promise is pending. If an item was already
+      given to this consumer, it goes back to the front of the channel.
+
+      Once the promise is resolved, canceling it does nothing, as for any
+      promise: the item is the caller's. A [take] is resolved at once when the
+      channel has an item, and when its own loop pushes one. So, as with
+      {!Lwt_mvar.take}, [Lwt.pick] over [take] on several channels loses an
+      item when two takes are resolved before [pick] cancels the losers: look
+      at the state of each [take] after [pick] to keep it. An item pushed by
+      another domain is given to the loop at its next iteration, one take at
+      a time, so the cancellation by [pick] comes first, and the item goes
+      back to its channel. *)
+
+  val try_take : 'a t -> [`Item of 'a | `Empty | `Closed]
+  (** Takes the next buffered item if there is one, and returns [`Item v].
+      Returns [`Empty] if the channel is open and empty (including a
+      [capacity = 0] channel with waiting producers), and [`Closed] if it is
+      closed and empty. It does not wait, never raises, and needs no loop. *)
+
+  val close : 'a t -> unit
+  (** Closes the channel. Waiting consumers get [None], waiting producers are
+      rejected with {!Closed}, and items already in the channel are still
+      there to be taken. Closing again does nothing.
+
+      An item already handed to a consumer that has not taken it yet, because
+      its loop has not run, can come back to the channel after [close], if
+      that consumer is canceled or its loop is retired. A consumer that got
+      [None] meanwhile does not see it. *)
+
+  val length : 'a t -> int
+  (** How many items are waiting. A snapshot. *)
+
+  val is_closed : 'a t -> bool
+  (** A snapshot. *)
 end

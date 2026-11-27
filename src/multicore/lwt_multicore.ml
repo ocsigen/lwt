@@ -432,6 +432,7 @@ type 'a queue = {mutable front : 'a list; mutable back : 'a list}
 
 let queue_create () = {front = []; back = []}
 let queue_push q x = q.back <- x :: q.back
+let queue_push_front q x = q.front <- x :: q.front
 
 let rec queue_pop q =
   match q.front with
@@ -1022,4 +1023,291 @@ module Condition = struct
         Lwt.finalize
           (fun () -> w.w_promise)
           (fun () -> Lwt.no_cancel (Mutex.lock mutex))
+end
+
+module Channel = struct
+  exception Closed
+
+  type 'a t =
+    { guard : Stdlib.Mutex.t
+    ; capacity : int
+    ; items : 'a queue
+    ; takers : 'a option waiters
+      (* Loops waiting to take. Each gets an option, [None] meaning that the
+         channel is closed and drained, so that a consumer sees the end
+         instead of waiting forever. *)
+    ; room : unit waiters
+      (* Loops waiting for room. They carry no value. A woken pusher holds a
+         reservation, and retries. *)
+    ; mutable size : int
+      (* Kept, so that a push does not walk the lists under the lock. *)
+    ; mutable reserved : int
+      (* Room reserved for woken pushers that have not retried yet: a newcomer
+         counts it as taken, so a waiting pusher cannot be overtaken. A
+         canceled pusher gives its reservation back. *)
+    ; mutable closed : bool }
+
+  let create ~capacity =
+    if capacity < 0 then invalid_arg "Lwt_multicore.Channel.create";
+    { guard = Stdlib.Mutex.create ()
+    ; capacity
+    ; items = queue_create ()
+    ; takers = waiters_create ()
+    ; room = waiters_create ()
+    ; size = 0
+    ; reserved = 0
+    ; closed = false }
+
+  let length t =
+    Stdlib.Mutex.lock t.guard;
+    let n = t.size in
+    Stdlib.Mutex.unlock t.guard;
+    n
+
+  let is_closed t =
+    Stdlib.Mutex.lock t.guard;
+    let closed = t.closed in
+    Stdlib.Mutex.unlock t.guard;
+    closed
+
+  (* Hands [v] to a waiting taker, or stores it. Also the path of a value given
+     back by a canceled taker, which goes to the front, so that order is
+     kept. *)
+  let rec deposit t v =
+    Stdlib.Mutex.lock t.guard;
+    match waiters_pop t.takers with
+    | Some w ->
+        Stdlib.Mutex.unlock t.guard;
+        wake w (Some v) ~on_dead:(fun () -> deposit t v)
+    | None ->
+        queue_push_front t.items v;
+        t.size <- t.size + 1;
+        Stdlib.Mutex.unlock t.guard
+
+  (* Room may have appeared: reserves it for the first waiting pusher, if the
+     room is real (a value given back can hold the channel over its bound).
+     For a rendezvous channel ([capacity = 0]), a waiting pusher is woken when
+     no buffered item is waiting and there are more waiting takers than
+     reserved pushers. Called in the critical section that freed the room or
+     added a taker. *)
+  let reserve_locked t =
+    let can_reserve =
+      if t.capacity = 0
+      then t.size = 0 && t.reserved < t.takers.live
+      else t.size + t.reserved < t.capacity
+    in
+    if not can_reserve
+    then None
+    else
+      match waiters_pop t.room with
+      | None -> None
+      | Some w ->
+          t.reserved <- t.reserved + 1;
+          Some w
+
+  (* A taker to hand an item to at once. In a rendezvous channel, the first
+     [reserved] takers are kept for the pushers woken for them, so that a
+     newcomer does not overtake a pusher whose loop has not retried yet. *)
+  let free_taker_locked t =
+    if t.capacity = 0 && t.reserved >= t.takers.live
+    then None
+    else waiters_pop t.takers
+
+  let rec wake_reserved t = function
+    | None -> ()
+    | Some w -> wake w () ~on_dead:(fun () -> release_reservation t)
+
+  (* A reservation that will not be used, by a pusher canceled after it was
+     served: the slot goes to the next pusher, or is free. *)
+  and release_reservation t =
+    Stdlib.Mutex.lock t.guard;
+    t.reserved <- t.reserved - 1;
+    let next = reserve_locked t in
+    Stdlib.Mutex.unlock t.guard;
+    wake_reserved t next
+
+  (* The retry of a woken pusher, which holds a reservation. *)
+  let rec push_reserved t v =
+    Stdlib.Mutex.lock t.guard;
+    t.reserved <- t.reserved - 1;
+    if t.closed
+    then begin
+      Stdlib.Mutex.unlock t.guard;
+      Lwt.fail Closed
+    end
+    else
+      match waiters_pop t.takers with
+      | Some taker ->
+          (* Straight to a consumer that came meanwhile; the reserved slot is
+             then unused, and goes to the next pusher. *)
+          let next = reserve_locked t in
+          Stdlib.Mutex.unlock t.guard;
+          iter_all
+            (fun f -> f ())
+            [ (fun () -> wake taker (Some v) ~on_dead:(fun () -> deposit t v))
+            ; (fun () -> wake_reserved t next) ];
+          Lwt.return_unit
+      | None ->
+          if t.capacity = 0
+          then begin
+            (* The taker that woke us was canceled meanwhile: wait again. *)
+            Stdlib.Mutex.unlock t.guard;
+            push t v
+          end
+          else begin
+            queue_push t.items v;
+            t.size <- t.size + 1;
+            Stdlib.Mutex.unlock t.guard;
+            Lwt.return_unit
+          end
+
+  and push t v =
+    let rec attempt waiter =
+      Stdlib.Mutex.lock t.guard;
+      if t.closed
+      then begin
+        Stdlib.Mutex.unlock t.guard;
+        Lwt.fail Closed
+      end
+      else
+        match free_taker_locked t with
+        | Some taker ->
+            (* Straight to a waiting consumer, without touching the buffer. *)
+            Stdlib.Mutex.unlock t.guard;
+            wake taker (Some v) ~on_dead:(fun () -> deposit t v);
+            Lwt.return_unit
+        | None -> (
+            if t.size + t.reserved < t.capacity
+            then begin
+              queue_push t.items v;
+              t.size <- t.size + 1;
+              Stdlib.Mutex.unlock t.guard;
+              Lwt.return_unit
+            end
+            else
+              (* Full, reservations included: wait for room, which will be
+                 reserved for us, and retry then. The value stays with us, so
+                 canceling a push is harmless. *)
+              match waiter with
+              | None ->
+                  Stdlib.Mutex.unlock t.guard;
+                  with_new_waiter attempt
+              | Some w ->
+                  waiters_push t.room w;
+                  Stdlib.Mutex.unlock t.guard;
+                  on_cancel_withdraw w ~withdraw:(fun () ->
+                    Stdlib.Mutex.lock t.guard;
+                    waiters_withdraw t.room w;
+                    Stdlib.Mutex.unlock t.guard);
+                  Lwt.bind w.w_promise (fun () -> push_reserved t v))
+    in
+    attempt None
+
+  let take t =
+    let rec attempt waiter =
+      Stdlib.Mutex.lock t.guard;
+      match queue_pop t.items with
+      | Some v ->
+          t.size <- t.size - 1;
+          (* Taking freed a slot, so a blocked producer may go. *)
+          let next = reserve_locked t in
+          Stdlib.Mutex.unlock t.guard;
+          wake_reserved t next;
+          Lwt.return (Some v)
+      | None -> (
+          if t.closed
+          then begin
+            Stdlib.Mutex.unlock t.guard;
+            Lwt.return_none
+          end
+          else
+            match waiter with
+            | None ->
+                Stdlib.Mutex.unlock t.guard;
+                with_new_waiter attempt
+            | Some w ->
+                waiters_push t.takers w;
+                let next = if t.capacity = 0 then reserve_locked t else None in
+                Stdlib.Mutex.unlock t.guard;
+                on_cancel_withdraw w ~withdraw:(fun () ->
+                  Stdlib.Mutex.lock t.guard;
+                  waiters_withdraw t.takers w;
+                  Stdlib.Mutex.unlock t.guard);
+                wake_reserved t next;
+                w.w_promise)
+    in
+    attempt None
+
+  let try_push t v =
+    Stdlib.Mutex.lock t.guard;
+    if t.closed
+    then begin
+      Stdlib.Mutex.unlock t.guard;
+      `Closed
+    end
+    else
+      match free_taker_locked t with
+      | Some taker ->
+          Stdlib.Mutex.unlock t.guard;
+          wake taker (Some v) ~on_dead:(fun () -> deposit t v);
+          `Ok
+      | None ->
+          if t.size + t.reserved < t.capacity
+          then begin
+            queue_push t.items v;
+            t.size <- t.size + 1;
+            Stdlib.Mutex.unlock t.guard;
+            `Ok
+          end
+          else begin
+            Stdlib.Mutex.unlock t.guard;
+            `Full
+          end
+
+  let try_take t =
+    Stdlib.Mutex.lock t.guard;
+    match queue_pop t.items with
+    | Some v ->
+        t.size <- t.size - 1;
+        let next = reserve_locked t in
+        Stdlib.Mutex.unlock t.guard;
+        wake_reserved t next;
+        `Item v
+    | None ->
+        let closed = t.closed in
+        Stdlib.Mutex.unlock t.guard;
+        if closed then `Closed else `Empty
+
+  (* Closes the channel, under the lock. Returns the waiters to wake, outside
+     it. *)
+  let close_locked t =
+    if t.closed
+    then ([], []), ([], [])
+    else begin
+      t.closed <- true;
+      waiters_take_all t.takers, waiters_take_all t.room
+    end
+
+  (* Consumers get the end of the channel, and producers waiting for room are
+     rejected, since pushing to a closed channel fails. *)
+  let wake_closed (takers, room) =
+    iter_all
+      (fun f -> f ())
+      [ (fun () ->
+          iter_all
+            (fun w -> wake w None ~on_dead:no_give_back)
+            (waiters_assemble takers))
+      ; (fun () ->
+          iter_all
+            (fun w ->
+               wake_with w
+                 ~resolve:(fun r -> Lwt.wakeup_later_exn r Closed)
+                 ~on_dead:no_give_back)
+            (waiters_assemble room)) ]
+
+  let close t =
+    Stdlib.Mutex.lock t.guard;
+    let taken = close_locked t in
+    Stdlib.Mutex.unlock t.guard;
+    wake_closed taken
 end
