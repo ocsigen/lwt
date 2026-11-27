@@ -9,6 +9,16 @@
   (>= %{ocaml_version} "5.0"))
  (libraries lwt.unix lwt_multicore))
 
+; An ivar: each loop that waits gets its own local promise.
+
+(test
+ (name ivar)
+ (package lwt_multicore)
+ (modules ivar)
+ (build_if
+  (>= %{ocaml_version} "5.0"))
+ (libraries lwt.unix lwt_multicore))
+
 ; call runs a function on another loop: value, exception, rejection, a target
 ; that leaves before or after f runs, a runtime exception, cancellation before
 ; and after f runs, our own loop.
@@ -17,6 +27,18 @@
  (name call)
  (package lwt_multicore)
  (modules call)
+ (build_if
+  (>= %{ocaml_version} "5.0"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; An exit hook of a spawned domain that waits for another domain.
+
+(test
+ (name exit_hook_wait)
+ (package lwt_multicore)
+ (modules exit_hook_wait)
  (build_if
   (>= %{ocaml_version} "5.0"))
  (enabled_if
@@ -35,12 +57,36 @@
   (<> %{os_type} "Win32"))
  (libraries lwt.unix lwt_multicore))
 
+; Waiting in a loop run after the retirement fails.
+
+(test
+ (name late_loop)
+ (package lwt_multicore)
+ (modules late_loop)
+ (build_if
+  (>= %{ocaml_version} "5.0"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
 ; Work posted after work that ends the loop runs at the next run.
 
 (test
  (name drain_exception)
  (package lwt_multicore)
  (modules drain_exception)
+ (build_if
+  (>= %{ocaml_version} "5.0"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; Ivar.try_resolve, try_reject, of_value and peek.
+
+(test
+ (name ivar_try)
+ (package lwt_multicore)
+ (modules ivar_try)
  (build_if
   (>= %{ocaml_version} "5.0"))
  (enabled_if

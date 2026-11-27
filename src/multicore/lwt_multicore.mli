@@ -26,8 +26,9 @@ exception Loop_retired
     domain before it exits, for instance with {!Loop.self}.
 
     A loop can still run after it is retired, in a [Domain.at_exit] callback,
-    but other domains cannot reach it. So a call started there fails with this
-    exception, instead of waiting forever. *)
+    but other domains cannot reach it. So a wait started there fails with this
+    exception, instead of waiting forever (awaiting an already-resolved
+    {!Ivar.t} still succeeds). *)
 
 module Loop : sig
   type t
@@ -37,7 +38,8 @@ module Loop : sig
   val self : unit -> t
   (** [self ()] is a handle on the loop of the calling domain. The first call
       creates the inbox of the loop and the notification that empties it. A
-      domain that never calls it pays nothing.
+      domain that never calls it, and never waits for a value of this module,
+      pays nothing.
 
       @raise Loop_retired if the loop of the calling domain is already
       retired. *)
@@ -87,7 +89,7 @@ module Loop : sig
       raised by [f] becomes a rejection, as with {!Lwt.apply}. If [f] raises
       an exception that ends the loop, the call is rejected with it first.
       The promise of [f] stays on [loop]. Only its outcome crosses domains, so
-      it must be plain data.
+      it must be plain data, as for a {!Ivar.t}.
 
       Canceling the local promise cancels the promise of [f] on [loop], as
       {!Lwt.cancel} does. If other code also uses that promise, wrap it in
@@ -103,4 +105,65 @@ module Loop : sig
 
       Call it from the thread that runs the loop of its domain, like the other
       Lwt functions. *)
+end
+
+(** {2 A value several loops can wait for} *)
+
+module Ivar : sig
+  type 'a t
+  (** A value that is resolved once. Any domain can resolve it, and many loops
+      can wait for it. Use it to get a result from another domain.
+
+      The value goes to other domains, so it must be safe to share. Use plain
+      values, immutable structures, or values that you stop using. Do not send
+      a mutable structure that you still use, an Lwt promise, or a value that
+      belongs to one domain ({!Lwt_io.channel}, {!Lwt_unix.file_descr},
+      {!Lwt_mutex.t} and the others). These belong to the loop that made them.
+      The type does not prevent it. *)
+
+  val create : unit -> 'a t
+  (** [create ()] is a new value, not resolved yet. *)
+
+  val of_value : 'a -> 'a t
+  (** [of_value v] is a value already fulfilled with [v]. *)
+
+  val await : 'a t -> 'a Lwt.t
+  (** [await t] is a normal local promise of the calling loop. It is fulfilled
+      when [t] is fulfilled, and rejected when [t] is rejected. Several loops
+      can wait for the same [t]. Each one gets its own promise, resolved on its
+      own domain.
+
+      Canceling this promise rejects it with {!Lwt.Canceled}. It does not
+      resolve [t], and the other waiters keep waiting. *)
+
+  val resolve : 'a t -> 'a -> unit
+  (** [resolve t v] fulfills [t], and wakes every loop waiting for it, each on
+      its own domain.
+
+      If the calling loop is itself waiting, its promise is resolved on this
+      loop with {!Lwt.wakeup_later}. Other loops are woken through their
+      inbox, and see it at their next iteration. A waiter whose domain has
+      terminated is skipped.
+
+      @raise Invalid_argument if [t] is already resolved, as {!Lwt.wakeup_later}
+      does. *)
+
+  val reject : 'a t -> exn -> unit
+  (** Like {!resolve}, with a rejection.
+
+      @raise Invalid_argument if [t] is already resolved. *)
+
+  val try_resolve : 'a t -> 'a -> bool
+  (** Like {!resolve}, but returns [false] instead of raising if [t] is already
+      resolved. Use it when several domains may race to resolve [t]: the first
+      one wins. *)
+
+  val try_reject : 'a t -> exn -> bool
+  (** Like {!reject}, but returns [false] instead of raising if [t] is already
+      resolved. *)
+
+  val peek : 'a t -> ('a, exn) result option
+  (** [peek t] is the outcome of [t] if it is resolved, and [None] otherwise.
+      Unlike {!await}, it does not wait, and needs no loop. Once it is [Some],
+      it stays so. *)
 end
