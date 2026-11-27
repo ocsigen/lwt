@@ -35,6 +35,10 @@ module Loop : sig
   (** A handle on a running Lwt loop. Other domains use it to send work to that
       loop. It is plain data, so you can pass it to another domain. *)
 
+  type spawned
+  (** A loop spawned with {!spawn}. Only spawned loops can be stopped with
+      {!stop}. Use {!handle} to obtain its {!t}. *)
+
   val self : unit -> t
   (** [self ()] is a handle on the loop of the calling domain. The first call
       creates the inbox of the loop and the notification that empties it. A
@@ -54,6 +58,44 @@ module Loop : sig
 
   val is_retired : t -> bool
   (** Whether the loop has been retired. A snapshot. *)
+
+  val spawn : unit -> spawned
+  (** [spawn ()] spawns a domain that runs a loop until {!stop}. Use {!handle}
+      to get its {!t} and send it work with {!post} and {!call}.
+
+      @raise Failure if the domain cannot be spawned, as [Domain.spawn]
+      does. *)
+
+  val handle : spawned -> t
+  (** The handle of a spawned loop, to pass to {!post} and {!call}. *)
+
+  val stop : spawned -> unit Lwt.t
+  (** [stop s] stops a loop made by {!spawn}, and waits for its domain to
+      terminate. The work posted to it before [stop] runs first. Then
+      {!Lwt_main.run} returns on that domain, its exit hooks run, and the loop
+      is retired. Promises that callers still follow on it, with {!call}, are
+      rejected with {!Loop_retired}. The domain is joined from a system
+      thread once its loop has ended, so the calling loop keeps running
+      meanwhile.
+
+      If the loop died of an exception that it does not catch, the promise is
+      rejected with that exception. Canceling the promise does not stop the
+      shutdown; a later [stop] waits for it and joins its domain. Stopping a
+      loop again does nothing more.
+
+      A loop can stop itself: [stop] called from that loop ends it, but does
+      not join its domain, which a thread of that domain cannot do. The
+      promise is then resolved on that domain once its {!Lwt_main.run} has
+      returned, before the exit hooks run, and its callbacks run there and
+      then. A {!call} that waits for it is answered. A later [stop] from
+      another domain joins the domain. *)
+
+  val with_loop : (t -> 'a Lwt.t) -> 'a Lwt.t
+  (** [with_loop f] spawns a loop, passes its handle to [f], and stops and
+      joins it once [f] finishes, whether [f] succeeds, fails or is canceled.
+
+      @raise Failure if the domain cannot be spawned, as [Domain.spawn]
+      does. *)
 
   val post : t -> (unit -> unit) -> unit
   (** [post loop f] sends [f] to [loop] and wakes it up. [f] runs on the
