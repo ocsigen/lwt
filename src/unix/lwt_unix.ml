@@ -103,7 +103,11 @@ type domain_state =
       * int)
         Lwt_sequence.t
   ; mutable sigchld_installed : bool
-  ; mutable retired : bool (* The domain has exited. *) }
+  ; mutable retired : bool (* The domain has exited. *)
+  ; at_retirement : (unit -> unit) list ref
+    (* What to run when this loop is retired, after its exit hooks (see
+       [at_loop_exit]). *)
+  }
 
 let rec abort_jobs_aux jobs exn =
   match Lwt_sequence.take_opt_l jobs with
@@ -127,7 +131,8 @@ let domain_state : domain_state Lwt_dls.t =
       ; signals = Signal_map.empty
       ; wait_children = Lwt_sequence.create ()
       ; sigchld_installed = false
-      ; retired = false }
+      ; retired = false
+      ; at_retirement = ref [] }
     in
     (* Retire the channel when the domain exits. Exit hooks may run jobs
        ([Lwt_io.flush_all] does), so they must run first. This holds since
@@ -155,6 +160,13 @@ let domain_state : domain_state Lwt_dls.t =
         (* Unsubscribe from signals, or the process-wide handler would stay
            installed with no loop to deliver to. *)
         !drop_signal_subscriptions ();
+        (* A callback that raises must not keep the others from running, nor
+           the channel from being freed. Its exception goes to
+           [Lwt.async_exception_hook]: raised from here, it would skip the
+           [Domain.at_exit] callbacks registered before this one. *)
+        List.iter
+          (fun f -> try f () with exn -> !Lwt.async_exception_hook exn)
+          !(state.at_retirement);
         Lwt_engine.stop_event event;
         (* Purge before freeing the channel. Once it is freed, another domain
            may reuse its index, and the purge would remove its notifications
@@ -180,6 +192,10 @@ let[@inline] self_channel () = (live_state ()).chan
 (* For [Lwt_main]; see [domain_state]. *)
 let ensure_channel () = ignore (Lwt_dls.get domain_state)
 let notification_channel_closed () = (self_state ()).retired
+
+let at_loop_exit f =
+  let state = live_state () in
+  state.at_retirement := f :: !(state.at_retirement)
 
 (* +-----------------------------------------------------------------+
    | Configuration                                                   |
@@ -2616,6 +2632,15 @@ let reinstall_signal_handler signum =
 
 external reset_after_fork : unit -> unit = "lwt_unix_reset_after_fork"
 
+(* Process-wide: [fork] runs with a single domain. Kept in the order they were
+   added, which is the order they run in. *)
+let fork_child_hooks : (unit -> unit) list Atomic.t = Atomic.make []
+
+let rec on_fork_child f =
+  let hooks = Atomic.get fork_child_hooks in
+  if not (Atomic.compare_and_set fork_child_hooks hooks (hooks @ [f]))
+  then on_fork_child f
+
 (* TODO: replace fork with something thread+domain safe *)
 let fork () =
   (* No domain check is needed, since the runtime refuses [Unix.fork] once any
@@ -2639,6 +2664,7 @@ let fork () =
       (* A new record, so that the closures of the jobs cancelled below do not
          update the new count. *)
       Lwt_dls.set domain_state {old with event; job_count = 0};
+      List.iter (fun f -> f ()) (Atomic.get fork_child_hooks);
       (* Collect all pending jobs. *)
       let jobs = (self_state ()).jobs in
       let l = Lwt_sequence.fold_l (fun (_, f) l -> f :: l) jobs [] in

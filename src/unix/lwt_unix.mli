@@ -1620,3 +1620,22 @@ val wake_pending_notifications : unit -> unit
 
     For internal use: {!Lwt_main} calls it before running exit hooks, in case
     [Stdlib.exit] was called from a notification handler. *)
+
+val on_fork_child : (unit -> unit) -> unit
+[@@alert trespassing "Internal to the Lwt packages, keep away."]
+(** [on_fork_child f] makes {!fork} call [f] in the child, after the
+    notification channel of the child is reset. The notifications that were
+    pending in it are dropped, since they belong to the parent. [Lwt_multicore]
+    sends the wake-up of its inbox again there. *)
+
+val at_loop_exit : (unit -> unit) -> unit
+[@@alert trespassing "Internal to the Lwt packages, keep away."]
+(** [at_loop_exit f] runs [f] when the calling domain's loop is retired, after
+    the loop's exit hooks have been drained. The loop is already marked
+    retired then: [f] cannot create a notification or start a job, but it can
+    send a notification to another loop. Registered last, run first. If [f]
+    raises, the other functions still run, and the exception goes to
+    {!Lwt.async_exception_hook}. Never run on the main domain, whose loop lives
+    as long as the process. [Lwt_multicore] closes a loop's inbox there.
+
+    @raise Failure if the calling domain's loop is already retired. *)
