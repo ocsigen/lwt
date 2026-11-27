@@ -1,11 +1,12 @@
 (* This file is part of Lwt, released under the MIT license. See LICENSE.md for
    details, or visit https://github.com/ocsigen/lwt/blob/master/LICENSE.md. *)
 
-(* This module is part of the Lwt packages, so it may use the per-domain
-   layer. *)
+(* This module is part of the Lwt packages, so it may use the per-domain layer,
+   and [Lwt.Private] to find the owner of a promise, for [adopt]. *)
 [@@@alert "-trespassing"]
 
 module Lwt_dls = Lwt_dls
+module Private = Lwt.Private
 
 [@@@alert "+trespassing"]
 
@@ -117,6 +118,86 @@ let post loop job =
   (try Inbox.push loop.inbox (Job job) with Inbox.Closed -> raise Loop_retired);
   wake_up loop
 
+(* The loops by domain, for [adopt], which must reach the loop of a promise's
+   owner. Every loop registers when it starts (see below), and work for a
+   domain whose loop has not started yet waits for it. Domain ids are never
+   reused, so [Retired] is exact. An entry is never removed. For a retired
+   loop, it is a few words. For a domain that never runs a loop, it keeps all
+   the work posted to it. *)
+type entry =
+  | Running of loop
+  | Waiting of job list (* Newest first. *)
+  | Retired
+
+let registry : (int, entry) Hashtbl.t = Hashtbl.create 8
+let registry_mutex = Mutex.create ()
+
+(* The lock is released even if [f] raises: the table may grow, which is a
+   large allocation. The other critical sections of this module allocate only
+   small blocks, and do not guard against an asynchronous exception, such as
+   [Out_of_memory] or [Break]: it would leave their lock taken. The decision is
+   taken under the lock, and acted on after it. *)
+let with_registry f =
+  Mutex.lock registry_mutex;
+  match f () with
+  | v ->
+      Mutex.unlock registry_mutex;
+      v
+  | exception exn ->
+      let bt = Printexc.get_raw_backtrace () in
+      Mutex.unlock registry_mutex;
+      Printexc.raise_with_backtrace exn bt
+
+(* Runs on the loop's own domain, normally once: [Running existing] is found
+   only if two threads of the domain created the handle at the same time, in
+   which case we keep [existing] rather than replacing it. The work that was
+   waiting for the loop goes into its inbox oldest first, under the lock, so
+   that work posted once the loop is [Running] comes after it. Only the wake-up
+   is outside. *)
+let register l =
+  let outcome =
+    with_registry (fun () ->
+      match Hashtbl.find_opt registry l.domain_id with
+      | Some Retired -> `Retired
+      | Some (Running existing) -> `Existing existing
+      | Some (Waiting jobs) ->
+          (* The inbox is new, so not closed. *)
+          List.iter (fun job -> Inbox.push l.inbox (Job job)) (List.rev jobs);
+          Hashtbl.replace registry l.domain_id (Running l);
+          `Registered true
+      | None ->
+          Hashtbl.replace registry l.domain_id (Running l);
+          `Registered false)
+  in
+  match outcome with
+  | `Registered had_work ->
+      if had_work then wake_up l;
+      `Ok
+  | (`Existing _ | `Retired) as err -> err
+
+let retire domain_id =
+  with_registry (fun () -> Hashtbl.replace registry domain_id Retired)
+
+(* Posts [job] to the loop of domain [domain_id], or keeps it until that loop
+   starts.
+   @raise Loop_retired if that loop is retired. *)
+let post_to_domain domain_id job =
+  match
+    with_registry (fun () ->
+      match Hashtbl.find_opt registry domain_id with
+      | Some (Running l) -> `Post l
+      | Some Retired -> `Retired
+      | Some (Waiting jobs) ->
+          Hashtbl.replace registry domain_id (Waiting (job :: jobs));
+          `Kept
+      | None ->
+          Hashtbl.replace registry domain_id (Waiting [job]);
+          `Kept)
+  with
+  | `Post l -> post l job
+  | `Retired -> raise Loop_retired
+  | `Kept -> ()
+
 (* The promises this loop follows for others are still pending, and the loop is
    retired, so nobody will resolve them: their followers are told. *)
 let give_up_followed l =
@@ -129,12 +210,14 @@ let give_up_followed l =
 (* Runs when the loop is retired, after its exit hooks, which may still need
    the inbox. Closing the inbox makes a later [Loop.post] fail instead of
    dropping work. The work left in it is abandoned, the followers of pending
-   promises are told, and the notification is removed. *)
+   promises are told, the domain is marked retired in the registry, and the
+   notification is removed. *)
 let retire_loop l =
   Atomic.set l.retired true;
   Inbox.close l.inbox;
   abandon_all l.inbox;
   give_up_followed l;
+  retire l.domain_id;
   Lwt_unix.stop_notification l.notification
 
 (* The loop of the main domain, once made: [Lwt_unix.fork] runs with a single
@@ -163,14 +246,31 @@ let self_slot : loop Lwt_dls.t =
       ; retired = Atomic.make false
       ; followed = Hashtbl.create 8 }
     in
-    (Lwt_unix.at_loop_exit [@alert "-trespassing"]) (fun () -> retire_loop l);
-    if Lwt_dls.is_main_domain () then Atomic.set main_loop (Some l);
-    l)
+    match register l with
+    | `Ok ->
+        (Lwt_unix.at_loop_exit [@alert "-trespassing"]) (fun () ->
+          retire_loop l);
+        if Lwt_dls.is_main_domain () then Atomic.set main_loop (Some l);
+        l
+    | `Existing existing ->
+        Lwt_unix.stop_notification notification;
+        existing
+    | `Retired ->
+        Lwt_unix.stop_notification notification;
+        raise Loop_retired)
 
 let self () =
   let l = Lwt_dls.get self_slot in
   if Atomic.get l.retired then raise Loop_retired;
   l
+
+(* Every loop of a program that links this module registers when it starts, so
+   that [adopt] needs no setup. Programs that do not link it pay nothing. *)
+let () =
+  (Lwt_main.on_loop_start [@alert "-trespassing"]) (fun () ->
+    (* A loop run after the retirement, by a [Domain.at_exit] callback, still
+       runs. It just cannot be reached from other domains. *)
+    try ignore (self ()) with Loop_retired -> ())
 
 (* A child of a fork lost the wake-up that was pending in the parent, if any.
    The work in its inbox is a copy of the parent's, and runs in the child too,
@@ -595,6 +695,21 @@ let follow ~send ~cancel start =
             try send {run = withdraw; abandon = ignore}
             with Loop_retired -> ());
           mine)
+
+let adopt (p : 'a Lwt.t) : 'a Lwt.t =
+  match Private.promise_owner_domain p with
+  (* Already resolved, so owned by nobody and readable from anywhere. *)
+  | None -> p
+  | Some owner ->
+      if owner = (Domain.self () :> int)
+      then
+        (* Already ours: adopting it would only add a round trip, so it is
+           returned unchanged. *)
+        p
+      else
+        (* Canceling leaves [p] alone, since it is not ours: its callback stays
+           on it until it is resolved, as with any [on_any]. *)
+        follow ~send:(post_to_domain owner) ~cancel:false (fun () -> p)
 
 let call loop f =
   follow ~send:(post loop) ~cancel:true (fun () -> Lwt.apply f ())

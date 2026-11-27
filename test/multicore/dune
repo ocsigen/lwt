@@ -19,6 +19,28 @@
   (>= %{ocaml_version} "5.2"))
  (libraries lwt.unix lwt_multicore))
 
+(test
+ (name adopt)
+ (package lwt_multicore)
+ (modules adopt)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (libraries lwt.unix lwt_multicore))
+
+; adopt needs no setup: registration when a loop starts, work waiting for a
+; loop that has not started, an owner that leaves after attaching, an owner
+; without a loop, two runs, and cancellation.
+
+(test
+ (name adopt_setup)
+ (package lwt_multicore)
+ (modules adopt_setup)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
 ; call runs a function on another loop: value, exception, rejection, a target
 ; that leaves before or after f runs, a runtime exception, cancellation before
 ; and after f runs, our own loop.
@@ -45,6 +67,18 @@
   (<> %{os_type} "Win32"))
  (libraries lwt.unix lwt_multicore))
 
+; An adoption whose owner leaves before attaching the callback is rejected.
+
+(test
+ (name departed_owner)
+ (package lwt_multicore)
+ (modules departed_owner)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
 ; Work that reposts itself to its own loop does not keep the loop to itself.
 
 (test
@@ -63,6 +97,18 @@
  (name late_loop)
  (package lwt_multicore)
  (modules late_loop)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; A first loop run after the retirement runs.
+
+(test
+ (name late_first_loop)
+ (package lwt_multicore)
+ (modules late_first_loop)
  (build_if
   (>= %{ocaml_version} "5.2"))
  (enabled_if
