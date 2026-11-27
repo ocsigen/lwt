@@ -14,6 +14,10 @@
    ocaml_runtime_exc_6
    set_engine
    run_after_fatal
+   loop_start_hook
+   loop_thread
+   fork_child_hook
+   loop_exit_raise
    domain_shared_lazies
    domain_exit_hooks
    domain_engines
@@ -409,4 +413,43 @@
  (name run_after_fatal)
  (package lwt)
  (modules run_after_fatal)
+ (libraries lwt.unix))
+
+; Lwt_main.on_loop_start, an internal hook.
+
+(test
+ (name loop_start_hook)
+ (package lwt)
+ (modules loop_start_hook)
+ (libraries lwt.unix))
+
+; Lwt_main.on_loop_thread, an internal function.
+
+(test
+ (name loop_thread)
+ (package lwt)
+ (modules loop_thread)
+ (libraries lwt.unix threads.posix))
+
+; Lwt_unix.on_fork_child, an internal hook. Uses fork, hence not on Windows.
+
+(test
+ (name fork_child_hook)
+ (package lwt)
+ (modules fork_child_hook)
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix))
+
+; A callback of Lwt_unix.at_loop_exit that raises does not skip the others.
+; Needs a second domain, hence OCaml 5. Uses Unix.alarm, hence not on Windows.
+
+(test
+ (name loop_exit_raise)
+ (package lwt)
+ (modules loop_exit_raise)
+ (build_if
+  (>= %{ocaml_version} "5.0"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
  (libraries lwt.unix))

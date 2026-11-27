@@ -131,3 +131,21 @@ module Exit_hooks : Hooks with type 'return_value kind = 'return_value Lwt.t
 val at_exit : (unit -> unit Lwt.t) -> unit
 (** [Lwt_main.at_exit hook] is the same as
     [ignore (Lwt_main.Exit_hooks.add_first hook)]. *)
+
+val on_loop_thread : unit -> bool
+[@@alert trespassing "Internal to the Lwt packages, keep away."]
+(** [on_loop_thread ()] is [true] if the calling system thread is the one
+    inside {!run}, or if no loop runs on this domain. Such a thread may resolve
+    this domain's promises directly. While a loop runs, another thread of the
+    same domain must hand the resolution to the loop instead, which
+    [Lwt_multicore] does. *)
+
+val on_loop_start : (unit -> unit) -> unit
+[@@alert trespassing "Internal to the Lwt packages, keep away."]
+(** [on_loop_start f] makes every later {!run}, on any domain, call [f] on its
+    own domain before it runs the promise. If [f] raises, {!run} raises it. The
+    run that drains the exit hooks does not call [f]. If the calling thread is
+    already running a loop, [f] is also called at once, for that loop. Loops
+    already running on other domains call it at their next {!run}.
+    [Lwt_multicore] uses it to register every loop, so that a promise of any
+    loop can be adopted. *)

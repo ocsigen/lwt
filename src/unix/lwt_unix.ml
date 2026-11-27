@@ -130,7 +130,11 @@ type notif =
        waits for, woken by its own subscription. *)
   ; mutable sigchld_installed : bool
   ; mutable retired : bool
-    (* Set once the channel is retired at domain exit; see [notif_slot]. *) }
+    (* Set once the channel is retired at domain exit; see [notif_slot]. *)
+  ; at_retirement : (unit -> unit) list ref
+    (* What to run when this loop is retired, after its exit hooks (see
+       [at_loop_exit]). *)
+  }
 
 let notif_slot : notif Lwt_dls.t =
   Lwt_dls.new_key (fun () ->
@@ -151,7 +155,8 @@ let notif_slot : notif Lwt_dls.t =
       ; signals = Signal_map.empty
       ; wait_children = Lwt_sequence.create ()
       ; sigchld_installed = false
-      ; retired = false }
+      ; retired = false
+      ; at_retirement = ref [] }
     in
     (* Retire the channel with the domain. An exit hook may need a job
        ([Lwt_io.flush_all] does), so the drain of exit hooks must run while the
@@ -189,6 +194,13 @@ let notif_slot : notif Lwt_dls.t =
         (* Unsubscribe, or the process-wide handler would stay installed for
            nobody, and swallow the signal. *)
         !drop_signal_subscriptions ();
+        (* A callback that raises must not keep the others from running, nor
+           the channel from being freed. Its exception goes to
+           [Lwt.async_exception_hook]: raised from here, it would skip the
+           [Domain.at_exit] callbacks registered before this one. *)
+        List.iter
+          (fun f -> try f () with exn -> !Lwt.async_exception_hook exn)
+          !(notif.at_retirement);
         Lwt_engine.stop_event event;
         (* Forget this loop's notifications before the slot is freed. Once it
            is free, another domain may take it and register notifications with
@@ -219,6 +231,10 @@ let ensure_channel () = ignore (Lwt_dls.get notif_slot)
 
 (* For [Lwt_preemptive], which then runs detached functions directly. *)
 let notification_channel_closed () = (self_notif ()).retired
+
+let at_loop_exit f =
+  let notif = live_notif () in
+  notif.at_retirement := f :: !(notif.at_retirement)
 
 (* +-----------------------------------------------------------------+
    | Configuration                                                   |
@@ -2687,6 +2703,15 @@ let reinstall_signal_handler signum =
 
 external reset_after_fork : unit -> unit = "lwt_unix_reset_after_fork"
 
+(* Process-wide: [fork] runs with a single domain. Kept in the order they were
+   added, which is the order they run in. *)
+let fork_child_hooks : (unit -> unit) list Atomic.t = Atomic.make []
+
+let rec on_fork_child f =
+  let hooks = Atomic.get fork_child_hooks in
+  if not (Atomic.compare_and_set fork_child_hooks hooks (hooks @ [f]))
+  then on_fork_child f
+
 (* TODO: replace fork with something thread+domain safe *)
 let fork () =
   (* The runtime refuses [Unix.fork] once any domain has been spawned, even
@@ -2715,6 +2740,7 @@ let fork () =
          those jobs still refer to the old record, so a job that completes
          after all does not count down in the new one. *)
       Lwt_dls.set notif_slot {old with event; job_count = 0};
+      List.iter (fun f -> f ()) (Atomic.get fork_child_hooks);
       (* Collect all pending jobs. *)
       let jobs = (self_notif ()).jobs in
       let l = Lwt_sequence.fold_l (fun (_, f) l -> f :: l) jobs [] in

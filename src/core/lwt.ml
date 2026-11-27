@@ -626,10 +626,10 @@ end = struct
   (* [read_underlying_state p] returns the state of [p]'s underlying promise,
      without shortening the chain of proxies and reading [p.state] only once at
      each step. It is for functions that may read a promise of another domain,
-     such as [Lwt.state]: they must not write to [p], and must not re-read
-     [p.state] after checking that it is not a [Proxy] (another domain could
-     turn [p] into a [Proxy] in between, which would break the [underlying]
-     GADT invariant). *)
+     such as [Lwt.state] and [Private.promise_owner_domain]: they must not
+     write to [p], and must not re-read [p.state] after checking that it is not
+     a [Proxy] (another domain could turn [p] into a [Proxy] in between, which
+     would break the [underlying] GADT invariant). *)
   let rec read_underlying_state : type u c.
     ('a, u, c) promise -> ('a, underlying, c) state
     =
@@ -3177,4 +3177,17 @@ module Private = struct
   let[@inline] check_owner (owner : Lwt_dls.token) =
     if (owner :> int) <> (Lwt_dls.self_token () :> int)
     then raise Domain_crossing
+
+  (* [promise_owner_domain p] is the identifier of the domain that owns [p], or
+     [None] if [p] is already resolved: a resolved promise has no owner. Used by
+     [Lwt_multicore.adopt], which asks the owner to attach the callback, since
+     [Domain_crossing] forbids attaching it from another domain. Not checked,
+     like [state], so it can be called from any domain, and it does not write
+     to the promise either. *)
+  let promise_owner_domain p =
+    let (Internal p) = to_internal_promise p in
+    match read_underlying_state p with
+    | Pending callbacks -> Some (callbacks.owner.dom :> int)
+    | Fulfilled _ -> None
+    | Rejected _ -> None
 end
