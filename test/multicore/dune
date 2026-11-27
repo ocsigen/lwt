@@ -81,6 +81,31 @@
   (<> %{os_type} "Win32"))
  (libraries lwt.unix lwt_multicore))
 
+; Loop.spawn and Loop.stop.
+
+(test
+ (name loop_spawn)
+ (package lwt_multicore)
+ (modules loop_spawn)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; A loop that stops itself, from its own loop: its loop ends, and a later
+; stop from another domain joins its domain.
+
+(test
+ (name self_stop)
+ (package lwt_multicore)
+ (modules self_stop)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
 ; Ivar.try_resolve, try_reject, of_value and peek.
 
 (test

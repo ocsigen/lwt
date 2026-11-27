@@ -401,6 +401,11 @@ module Ivar = struct
   let of_value v =
     {mutex = Mutex.create (); state = Fulfilled v; waiters = waiters_create ()}
 
+  let is_pending t =
+    Mutex.lock t.mutex;
+    let pending = match t.state with Pending -> true | _ -> false in
+    Mutex.unlock t.mutex; pending
+
   let peek t =
     Mutex.lock t.mutex;
     let outcome =
@@ -473,6 +478,29 @@ module Ivar = struct
     in
     attempt None
 end
+
+(* Waits until a domain's loop has finished (announced through [done_]), then
+   joins its domain from a system thread so that the calling loop keeps running
+   and [Lwt_preemptive] threads are not held while the domain is still busy.
+   If canceled while waiting, fails without joining: a later call joins it.
+
+   Called on the domain that it waits for, by a loop or a service that stops
+   itself, it does not join: [done_] is resolved there once the loop has ended,
+   and a thread of that domain that joined it would keep it from terminating.
+   A later call from another domain joins it. *)
+let await_and_join done_ domain =
+  let join () =
+    if Domain.get_id domain = Domain.self ()
+    then Lwt.return_unit
+    else Lwt_preemptive.detach Domain.join domain
+  in
+  Lwt.try_bind
+    (fun () -> Ivar.await done_)
+    join
+    (fun exn ->
+       if Ivar.is_pending done_
+       then Lwt.fail exn
+       else Lwt.bind (join ()) (fun () -> Lwt.fail exn))
 
 (* +-----------------------------------------------------------------+
    | Following a promise of another loop                             |
@@ -571,17 +599,83 @@ let follow ~send ~cancel start =
 let call loop f =
   follow ~send:(post loop) ~cancel:true (fun () -> Lwt.apply f ())
 
+(* [Loop.post] hides it below. *)
+let post_job = post
+
 module Loop = struct
   type t = loop
+  type spawned = {loop : loop; stop_loop : unit -> unit Lwt.t}
 
   let self = self
   let equal a b = a.domain_id = b.domain_id
   let is_current l = l.domain_id = (Domain.self () :> int)
   let is_retired l = Atomic.get l.retired
+  let handle s = s.loop
   let post = post_work
 
   let try_post loop f =
     match post_work loop f with () -> true | exception Loop_retired -> false
 
   let call = call
+
+  (* The new domain makes its loop and hands it over, then runs it until
+     [stop]. The caller waits on a condition variable for the handle. *)
+  let spawn () =
+    let mu = Stdlib.Mutex.create () in
+    let cv = Stdlib.Condition.create () in
+    let ready = ref None in
+    let publish outcome =
+      Stdlib.Mutex.lock mu;
+      ready := Some outcome;
+      Stdlib.Condition.signal cv;
+      Stdlib.Mutex.unlock mu
+    in
+    let done_ = Ivar.create () in
+    let domain =
+      Domain.spawn (fun () ->
+        match
+          let stopped, stop = Lwt.wait () in
+          self (), stopped, stop
+        with
+        | exception exn -> publish (Error exn)
+        | l, stopped, stop -> (
+            publish (Ok (l, stopped, stop));
+            (* Reported through [done_], not raised out of the domain, so that
+               the thread that joins it does not die of it and [Lwt_preemptive]
+               is only used once the loop has ended. *)
+            match Lwt_main.run stopped with
+            | () -> Ivar.resolve done_ ()
+            | exception exn -> Ivar.reject done_ exn))
+    in
+    Stdlib.Mutex.lock mu;
+    let rec wait () =
+      match !ready with
+      | Some outcome -> Stdlib.Mutex.unlock mu; outcome
+      | None ->
+          Stdlib.Condition.wait cv mu;
+          wait ()
+    in
+    match wait () with
+    | Error exn -> Domain.join domain; raise exn
+    | Ok (l, stopped, stop) ->
+        let stop_loop () =
+          (try
+             post_job l
+               { run =
+                   (fun () ->
+                     if Lwt.is_sleeping stopped then Lwt.wakeup_later stop ())
+               ; abandon = ignore }
+           with Loop_retired -> ());
+          await_and_join done_ domain
+        in
+        {loop = l; stop_loop}
+
+  (* The request goes through the inbox, after the work posted before it. The
+     domain is joined from a system thread once its loop ends, so that this
+     loop keeps running meanwhile. *)
+  let stop s = s.stop_loop ()
+
+  let with_loop f =
+    let s = spawn () in
+    Lwt.finalize (fun () -> f (handle s)) (fun () -> Lwt.no_cancel (stop s))
 end
