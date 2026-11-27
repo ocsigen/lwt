@@ -483,3 +483,223 @@ module Channel : sig
   val is_closed : 'a t -> bool
   (** A snapshot. *)
 end
+
+(** {2 Services and workers} *)
+
+exception Stopped
+(** {!Service.call} and {!Workers.detach} reject their promise with it when the
+    call did not run: the service or the workers were stopped, or died. *)
+
+module Service : sig
+  (** A domain that answers requests. One domain owns some state or
+      resources, and other loops send it requests. It is built from a
+      {!Channel} and an {!Ivar}.
+
+      A service has one type of requests and one type of answers. Callers
+      wait when it is busy. To run functions of any type on another loop, use
+      {!Loop.spawn} and {!Loop.call}. The two differ:
+
+      {ul
+      {- a service has a bounded queue, and callers wait when it is full;
+         the inbox of a loop has no bound;}
+      {- a service owns state, made by [init] and released by [dispose];}
+      {- {!stop} answers the calls already queued, while {!Loop.stop}
+         rejects the calls still running with {!Loop_retired};}
+      {- canceling {!Loop.call} cancels the promise of the function on the
+         other loop, while canceling {!call} does not stop a handler that has
+         started: a handler half run on the state of the service would leave
+         it inconsistent.}} *)
+
+  type ('req, 'res) t
+
+  val create :
+     ?capacity:int
+    -> ?max_concurrency:int
+    -> ?dispose:('state -> unit Lwt.t)
+    -> init:(unit -> 'state Lwt.t)
+    -> ('state -> 'req -> 'res Lwt.t)
+    -> ('req, 'res) t
+  (** [create ?capacity ?max_concurrency ?dispose ~init handler] spawns a
+      domain that runs its own loop, runs [init ()] there to create the
+      service's state, and answers requests with [handler state]. [init] runs
+      on the domain of the service, so the Lwt values it makes, such as a
+      connection or a channel, belong to the loop that uses them. [capacity]
+      is the size of the request channel: a caller that sends too many
+      requests waits. The default is 64.
+
+      [max_concurrency] is the maximum number of requests the service's loop
+      serves concurrently, 1 by default (strictly in order, one at a time).
+      Values greater than 1 allow cooperative Lwt concurrency on the service's
+      domain, for example when the service owns an {!Lwt_pool.t} of
+      connections.
+
+      When {!stop} finishes draining the channel and all in-flight requests,
+      [dispose state] runs on the service's domain if given, before {!stop}
+      resolves. If [dispose] fails, {!stop} is rejected with its exception.
+      [dispose] does not run if [init] failed or if the loop died of an
+      uncaught exception.
+
+      If [init] fails, the service is dead from the start, as below.
+
+      @raise Invalid_argument if [capacity] or [max_concurrency] is less than
+      1.
+      @raise Failure if the domain cannot be spawned. *)
+
+  val call : ('req, 'res) t -> 'req -> 'res Lwt.t
+  (** [call t req] sends [req] to the service and waits for the answer, as a
+      local promise. An exception raised by the handler comes back as a
+      rejection. Can be called from any domain.
+
+      If the promise is canceled before the service starts serving [req]
+      (whether waiting for room or still queued in the channel), the handler
+      does not run for it. Once the handler has started, canceling the promise
+      does not cancel the handler: it runs to completion and the answer is
+      dropped.
+
+      A call that did not run is rejected with {!Stopped}: after {!stop}, and
+      if the service died, from [init] failing or from an exception that
+      {!Lwt.Exception_filter} does not handle. The calls being served when the
+      service died are rejected with that exception. *)
+
+  val try_call : ('req, 'res) t -> 'req -> [`Ok of 'res Lwt.t | `Full | `Stopped]
+  (** Like {!call}, but does not wait when the request channel is full. Returns
+      [`Full] at once, to shed load, and [`Stopped] if the service is stopped
+      or dead. Otherwise, the request is queued, and [`Ok p] holds the
+      answer. *)
+
+  val queue_length : ('req, 'res) t -> int
+  (** How many requests are waiting in the channel. A snapshot. *)
+
+  val is_stopped : ('req, 'res) t -> bool
+  (** Whether the service's request channel is closed (stopped or dead). A
+      snapshot. *)
+
+  val stop : ('req, 'res) t -> unit Lwt.t
+  (** Closes the request channel, waits until the service has served the
+      requests it has, runs [dispose] if any, and joins its domain. Calls
+      already in the channel are answered. Calls not in the channel yet,
+      including calls waiting for room, are rejected with {!Stopped}.
+
+      If [init] failed or the handler raised an exception that
+      {!Lwt.Exception_filter} does not handle (by default, a runtime exception
+      such as [Stack_overflow]), the service is dead. The calls being served
+      are rejected with that exception, and so is this promise. The calls in
+      the channel and later calls are rejected with {!Stopped}.
+
+      [stop] waits for the requests being served. If the handler never
+      finishes, [stop] waits forever and the domain is never joined. The
+      domain is joined from a system thread once its loop has ended, so the
+      calling loop keeps running meanwhile.
+
+      Canceling the promise does not stop the shutdown, and the service still
+      stops. A later [stop] waits for it, and joins its domain. Stopping again
+      does nothing more.
+
+      A handler can stop its own service, for example on a shutdown request,
+      with [Lwt.async (fun () -> stop t)]. It must not wait for [stop], which
+      waits for the requests in flight, its own included. If [dispose] fails,
+      the rejection of [stop] then goes to {!Lwt.async_exception_hook}, which
+      ends the program by default: catch it if that can happen. As with
+      {!Loop.stop}, a [stop] called on the domain of the service does not
+      join it, and a later [stop] from another domain does. *)
+
+  val with_service :
+     ?capacity:int
+    -> ?max_concurrency:int
+    -> ?dispose:('state -> unit Lwt.t)
+    -> init:(unit -> 'state Lwt.t)
+    -> ('state -> 'req -> 'res Lwt.t)
+    -> (('req, 'res) t -> 'a Lwt.t)
+    -> 'a Lwt.t
+  (** [with_service ?capacity ?max_concurrency ?dispose ~init handler f]
+      creates a service, passes it to [f], and stops and joins it once [f]
+      finishes, whether [f] succeeds, fails or is canceled.
+
+      @raise Invalid_argument as {!create} does.
+      @raise Failure if the domain cannot be spawned. *)
+end
+
+module Workers : sig
+  (** Runs CPU-bound work on other domains. Unlike {!Lwt_preemptive.detach},
+      whose system thread shares the runtime lock of its domain, workers run
+      the work in parallel with the calling domain. The workers take jobs from
+      one shared bounded queue without running an Lwt loop of their own, so a
+      free worker takes the next job. *)
+
+  type t
+
+  val create : ?capacity:int -> ?domains:int -> unit -> t
+  (** [create ()] spawns [domains] worker domains. The default is one fewer
+      than {!Domain.recommended_domain_count}, and at least 1, since the
+      calling domain has work of its own. [capacity] is the number of jobs
+      that can wait for a worker, 64 by default.
+
+      This default suits a program with one Lwt loop. With several loops, or
+      with services, give a smaller [domains]. Together, the loops, the
+      services and the workers should not be more than
+      [Domain.recommended_domain_count ()].
+
+      @raise Invalid_argument if [domains] is given and is not positive, or if
+      [capacity] is less than 1.
+      @raise Failure if a domain cannot be spawned. *)
+
+  val detach : t -> ('a -> 'b) -> 'a -> 'b Lwt.t
+  (** [detach t f x] runs [f x] on one of the worker domains, and gives
+      back the result as a local promise. An exception becomes a rejection. If
+      [f x] raises an exception that {!Lwt.Exception_filter} does not handle
+      (by default, a runtime exception such as [Stack_overflow]), the call is
+      rejected with it and that worker terminates. If all workers have died,
+      the calls still queued and later calls are rejected with {!Stopped}.
+
+      [f] runs on another domain, so it must not use the promises, channels,
+      mutexes or file descriptors of the caller. Give it data, and get data
+      back. The ownership check refuses the rest. [f] is a plain function and
+      cannot wait for a promise. For work that waits, use a {!Service}.
+
+      If the promise is canceled before a worker starts running [f x] (whether
+      waiting for room or still queued), [f] does not run. Once [f x] has
+      started, canceling the promise does not stop it: it runs to the end, and
+      its result is dropped.
+
+      A caller waits when the queue is full, so that a caller cannot fill the
+      memory with waiting work.
+
+      After {!stop}, the promise is rejected with {!Stopped}. *)
+
+  val try_detach : t -> ('a -> 'b) -> 'a -> [`Ok of 'b Lwt.t | `Full | `Stopped]
+  (** Like {!detach}, but does not wait when the queue is full. Returns [`Full]
+      at once, to shed load, and [`Stopped] if the workers are stopped or all
+      dead. Otherwise, the job is queued, and [`Ok p] holds its result. *)
+
+  val queue_length : t -> int
+  (** How many jobs are waiting in the queue. A snapshot. *)
+
+  val is_stopped : t -> bool
+  (** Whether the queue is closed (stopped or all dead). A snapshot. *)
+
+  val stop : t -> unit Lwt.t
+  (** Closes the queue, waits for the jobs in it to run, and joins the worker
+      domains. Jobs already in the queue run; callers waiting for room and
+      later calls are rejected with {!Stopped}.
+
+      If a worker died of an exception that {!Lwt.Exception_filter} does not
+      handle, the promise is rejected with that exception once the domains
+      have been joined. Each domain is joined from a system thread once its
+      work has ended, so the calling loop keeps running meanwhile.
+
+      Canceling the promise does not stop the shutdown, and the workers still
+      stop. A later [stop] waits for it and joins their domains. Stopping
+      again does nothing more. *)
+
+  val with_workers :
+     ?capacity:int
+    -> ?domains:int
+    -> (t -> 'a Lwt.t)
+    -> 'a Lwt.t
+  (** [with_workers ?capacity ?domains f] creates workers, passes them to [f],
+      and stops and joins them once [f] finishes, whether [f] succeeds, fails
+      or is canceled.
+
+      @raise Invalid_argument as {!create} does.
+      @raise Failure if a domain cannot be spawned. *)
+end
