@@ -1045,7 +1045,11 @@ module Channel = struct
       (* Room reserved for woken pushers that have not retried yet: a newcomer
          counts it as taken, so a waiting pusher cannot be overtaken. A
          canceled pusher gives its reservation back. *)
-    ; mutable closed : bool }
+    ; mutable closed : bool
+    ; mutable orphan : ('a -> unit) option
+      (* Set by [kill], for a service whose loop died: what to do with an item
+         given back to the channel, which nobody will take. *)
+    }
 
   let create ~capacity =
     if capacity < 0 then invalid_arg "Lwt_multicore.Channel.create";
@@ -1056,7 +1060,8 @@ module Channel = struct
     ; room = waiters_create ()
     ; size = 0
     ; reserved = 0
-    ; closed = false }
+    ; closed = false
+    ; orphan = None }
 
   let length t =
     Stdlib.Mutex.lock t.guard;
@@ -1079,10 +1084,15 @@ module Channel = struct
     | Some w ->
         Stdlib.Mutex.unlock t.guard;
         wake w (Some v) ~on_dead:(fun () -> deposit t v)
-    | None ->
-        queue_push_front t.items v;
-        t.size <- t.size + 1;
-        Stdlib.Mutex.unlock t.guard
+    | None -> (
+      match t.orphan with
+      | Some orphan ->
+          Stdlib.Mutex.unlock t.guard;
+          orphan v
+      | None ->
+          queue_push_front t.items v;
+          t.size <- t.size + 1;
+          Stdlib.Mutex.unlock t.guard)
 
   (* Room may have appeared: reserves it for the first waiting pusher, if the
      room is real (a value given back can hold the channel over its bound).
@@ -1310,4 +1320,495 @@ module Channel = struct
     let taken = close_locked t in
     Stdlib.Mutex.unlock t.guard;
     wake_closed taken
+
+  (* For a service whose loop died: closes the channel, and hands the items it
+     holds, and those given back to it later, to [orphan]. All under one lock,
+     so that no item is stored after it. *)
+  let kill t orphan =
+    Stdlib.Mutex.lock t.guard;
+    t.orphan <- Some orphan;
+    let items = queue_take_all t.items in
+    t.size <- 0;
+    let taken = close_locked t in
+    Stdlib.Mutex.unlock t.guard;
+    iter_all
+      (fun f -> f ())
+      [ (fun () -> wake_closed taken)
+      ; (fun () -> iter_all orphan (queue_assemble items)) ]
+end
+
+(* +-----------------------------------------------------------------+
+   | A domain that serves requests                                   |
+   +-----------------------------------------------------------------+ *)
+
+exception Stopped
+
+(* A rejection with [Channel.Closed], when sending to the channel of a service,
+   means that it was stopped, or that it died: the call did not run.
+   The exception of a death goes only to the calls that were running, and to
+   [stop]. *)
+let handle_closed p =
+  Lwt.catch
+    (fun () -> p)
+    (function Channel.Closed -> Lwt.fail Stopped | exn -> Lwt.fail exn)
+
+module Service = struct
+  type ('req, 'res) request =
+    {req : 'req; reply : 'res Ivar.t; canceled : bool Atomic.t}
+
+  type ('req, 'res) t =
+    { requests : ('req, 'res) request Channel.t
+    ; stopped : unit Ivar.t
+    ; domain : unit Domain.t }
+
+  let create ?(capacity = 64) ?(max_concurrency = 1) ?dispose ~init handler =
+    if capacity < 1 || max_concurrency < 1
+    then invalid_arg "Lwt_multicore.Service.create";
+    let requests = Channel.create ~capacity in
+    let stopped = Ivar.create () in
+    let death = Atomic.make None in
+    let domain =
+      Domain.spawn (fun () ->
+        (* Set once [serve] finishes draining the channel normally, before
+           [dispose] runs. A failure of [dispose] fails [stop] without
+           masking [Stopped] on later calls. *)
+        let drained = ref false in
+        (* Replies of the requests currently being served. They are no longer
+           in the queue, so they are kept here for a death of the service to
+           reject them. Touched only on this service's domain. *)
+        let in_flight : (int, 'res Ivar.t) Hashtbl.t =
+          Hashtbl.create max_concurrency
+        in
+        let next_id = ref 0 in
+        let serve handle =
+          let rec worker () =
+            Lwt.bind (Channel.take requests) (function
+              | None -> Lwt.return_unit
+              | Some r when Option.is_some (Atomic.get death) ->
+                  (* Taken by a loop run after the death, by an exit hook. It
+                     did not run. *)
+                  ignore (Ivar.try_reject r.reply Stopped);
+                  Lwt.return_unit
+              | Some r when Atomic.get r.canceled ->
+                  (* Canceled while still queued: skip running the handler. *)
+                  worker ()
+              | Some r ->
+                  let id = !next_id in
+                  incr next_id;
+                  Hashtbl.replace in_flight id r.reply;
+                  (* The reply may already be rejected, if the service died
+                     meanwhile. *)
+                  Lwt.bind
+                    (Lwt.catch
+                       (fun () ->
+                          Lwt.bind (handle r.req) (fun res ->
+                            ignore (Ivar.try_resolve r.reply res);
+                            Lwt.return_unit))
+                       (fun exn ->
+                          ignore (Ivar.try_reject r.reply exn);
+                          Lwt.return_unit))
+                    (fun () ->
+                       Hashtbl.remove in_flight id;
+                       worker ()))
+          in
+          Lwt.bind
+            (if max_concurrency = 1
+             then worker ()
+             else Lwt.join (List.init max_concurrency (fun _ -> worker ())))
+            (fun () ->
+               drained := true;
+               Lwt.return_unit)
+        in
+        let run_service () =
+          Lwt.bind (Lwt.apply init ()) (fun state ->
+            let run_dispose () =
+              match dispose with
+              | Some f when Option.is_none (Atomic.get death) ->
+                  Lwt.apply f state
+              | Some _ | None ->
+                  (* Not after a death: a loop run later on this domain, by
+                     an exit hook, can still end [serve], but the state is
+                     that of a dead service. *)
+                  Lwt.return_unit
+            in
+            Lwt.bind
+              (Lwt.catch
+                 (fun () -> serve (handler state))
+                 (fun exn -> Lwt.bind (run_dispose ()) (fun () -> Lwt.fail exn)))
+              run_dispose)
+        in
+        (* [init] runs here, on the domain of the service, so that the
+           resources it makes belong to this loop. *)
+        match Lwt_main.run (run_service ()) with
+        | () ->
+            (* Announced before this domain exits, so that [stop] can wait
+               for the work to be finished rather than for the domain to be
+               reaped. *)
+            Ivar.resolve stopped ()
+        | exception exn ->
+            (* The loop died, of an exception it does not catch, or [init] or
+               [dispose] failed. Every call is rejected. The ones being served
+               get the exception. The ones that did not run get [Stopped]: the
+               ones in the channel, and the ones handed to this loop that it
+               did not take, now or when they are given back. No loop is needed
+               for this: the loop may not even start again. *)
+            if not !drained then Atomic.set death (Some exn);
+            Channel.kill requests (fun r ->
+              ignore (Ivar.try_reject r.reply Stopped));
+            Hashtbl.iter
+              (fun _ reply -> ignore (Ivar.try_reject reply exn))
+              in_flight;
+            Hashtbl.reset in_flight;
+            Ivar.reject stopped exn)
+    in
+    {requests; stopped; domain}
+
+  let call t req =
+    match self () with
+    | exception Loop_retired -> Lwt.fail Loop_retired
+    | _ ->
+        let reply = Ivar.create () in
+        let canceled = Atomic.make false in
+        let p =
+          Lwt.bind
+            (handle_closed (Channel.push t.requests {req; reply; canceled}))
+            (fun () -> Ivar.await reply)
+        in
+        Lwt.on_cancel p (fun () -> Atomic.set canceled true);
+        p
+
+  let try_call t req =
+    match self () with
+    | exception Loop_retired -> `Ok (Lwt.fail Loop_retired)
+    | _ -> (
+        let reply = Ivar.create () in
+        let canceled = Atomic.make false in
+        match Channel.try_push t.requests {req; reply; canceled} with
+        | `Ok ->
+            let p = Ivar.await reply in
+            Lwt.on_cancel p (fun () -> Atomic.set canceled true);
+            `Ok p
+        | `Full -> `Full
+        | `Closed -> `Stopped)
+
+  let queue_length t = Channel.length t.requests
+  let is_stopped t = Channel.is_closed t.requests
+
+  let stop t =
+    Channel.close t.requests;
+    await_and_join t.stopped t.domain
+
+  let with_service ?capacity ?max_concurrency ?dispose ~init handler f =
+    let svc = create ?capacity ?max_concurrency ?dispose ~init handler in
+    Lwt.finalize (fun () -> f svc) (fun () -> Lwt.no_cancel (stop svc))
+end
+
+(* +-----------------------------------------------------------------+
+   | Running work on other domains                                   |
+   +-----------------------------------------------------------------+ *)
+
+(* Worker domains taking jobs from one bounded queue, without running an Lwt
+   loop. Lwt callers wait in [room] when the queue is full, and workers wait on
+   a condition variable when it is empty. *)
+module Workers = struct
+  type job = {run : unit -> unit; fail : exn -> unit}
+
+  type job_queue =
+    { guard : Stdlib.Mutex.t
+    ; not_empty : Stdlib.Condition.t
+    ; capacity : int
+    ; items : job queue
+    ; room : unit waiters
+    ; mutable size : int
+    ; mutable reserved : int
+    ; mutable closed : bool }
+
+  let q_create ~capacity =
+    { guard = Stdlib.Mutex.create ()
+    ; not_empty = Stdlib.Condition.create ()
+    ; capacity
+    ; items = queue_create ()
+    ; room = waiters_create ()
+    ; size = 0
+    ; reserved = 0
+    ; closed = false }
+
+  let q_reserve_locked q =
+    if q.size + q.reserved >= q.capacity
+    then None
+    else
+      match waiters_pop q.room with
+      | None -> None
+      | Some w ->
+          q.reserved <- q.reserved + 1;
+          Some w
+
+  let rec q_wake_reserved q = function
+    | None -> ()
+    | Some w -> wake w () ~on_dead:(fun () -> q_release_reservation q)
+
+  and q_release_reservation q =
+    Stdlib.Mutex.lock q.guard;
+    q.reserved <- q.reserved - 1;
+    let next = q_reserve_locked q in
+    Stdlib.Mutex.unlock q.guard;
+    q_wake_reserved q next
+
+  let q_push_reserved q job =
+    Stdlib.Mutex.lock q.guard;
+    q.reserved <- q.reserved - 1;
+    if q.closed
+    then begin
+      Stdlib.Mutex.unlock q.guard;
+      Lwt.fail Channel.Closed
+    end
+    else begin
+      queue_push q.items job;
+      q.size <- q.size + 1;
+      Stdlib.Condition.signal q.not_empty;
+      Stdlib.Mutex.unlock q.guard;
+      Lwt.return_unit
+    end
+
+  let q_push q job =
+    let rec attempt waiter =
+      Stdlib.Mutex.lock q.guard;
+      if q.closed
+      then begin
+        Stdlib.Mutex.unlock q.guard;
+        Lwt.fail Channel.Closed
+      end
+      else if q.size + q.reserved < q.capacity
+      then begin
+        queue_push q.items job;
+        q.size <- q.size + 1;
+        Stdlib.Condition.signal q.not_empty;
+        Stdlib.Mutex.unlock q.guard;
+        Lwt.return_unit
+      end
+      else
+        match waiter with
+        | None ->
+            Stdlib.Mutex.unlock q.guard;
+            with_new_waiter attempt
+        | Some w ->
+            waiters_push q.room w;
+            Stdlib.Mutex.unlock q.guard;
+            on_cancel_withdraw w ~withdraw:(fun () ->
+              Stdlib.Mutex.lock q.guard;
+              waiters_withdraw q.room w;
+              Stdlib.Mutex.unlock q.guard);
+            Lwt.bind w.w_promise (fun () -> q_push_reserved q job)
+    in
+    attempt None
+
+  let q_try_push q job =
+    Stdlib.Mutex.lock q.guard;
+    if q.closed
+    then begin
+      Stdlib.Mutex.unlock q.guard;
+      `Closed
+    end
+    else if q.size + q.reserved < q.capacity
+    then begin
+      queue_push q.items job;
+      q.size <- q.size + 1;
+      Stdlib.Condition.signal q.not_empty;
+      Stdlib.Mutex.unlock q.guard;
+      `Ok
+    end
+    else begin
+      Stdlib.Mutex.unlock q.guard;
+      `Full
+    end
+
+  (* Returns the job with the caller waiting for room to wake, which the
+     worker wakes itself: the job must run even if that fails. *)
+  let q_take_blocking q =
+    Stdlib.Mutex.lock q.guard;
+    let rec wait () =
+      match queue_pop q.items with
+      | Some job ->
+          q.size <- q.size - 1;
+          let next = q_reserve_locked q in
+          Stdlib.Mutex.unlock q.guard;
+          Some (job, next)
+      | None ->
+          if q.closed
+          then begin
+            Stdlib.Mutex.unlock q.guard;
+            None
+          end
+          else begin
+            Stdlib.Condition.wait q.not_empty q.guard;
+            wait ()
+          end
+    in
+    wait ()
+
+  let q_wake_closed_room room =
+    iter_all
+      (fun w ->
+         wake_with w
+           ~resolve:(fun r -> Lwt.wakeup_later_exn r Channel.Closed)
+           ~on_dead:no_give_back)
+      (waiters_assemble room)
+
+  let q_close q =
+    Stdlib.Mutex.lock q.guard;
+    let room =
+      if q.closed
+      then [], []
+      else begin
+        q.closed <- true;
+        Stdlib.Condition.broadcast q.not_empty;
+        waiters_take_all q.room
+      end
+    in
+    Stdlib.Mutex.unlock q.guard;
+    q_wake_closed_room room
+
+  (* The last worker died: the jobs still queued did not run. *)
+  let q_kill q =
+    Stdlib.Mutex.lock q.guard;
+    let items = queue_take_all q.items in
+    q.size <- 0;
+    let room =
+      if q.closed
+      then [], []
+      else begin
+        q.closed <- true;
+        Stdlib.Condition.broadcast q.not_empty;
+        waiters_take_all q.room
+      end
+    in
+    Stdlib.Mutex.unlock q.guard;
+    iter_all
+      (fun f -> f ())
+      [ (fun () -> q_wake_closed_room room)
+      ; (fun () ->
+          iter_all (fun job -> job.fail Stopped) (queue_assemble items)) ]
+
+  type t = {jobs : job_queue; workers : (unit Domain.t * unit Ivar.t) array}
+
+  (* A job obeys [Lwt.Exception_filter]: an exception the filter lets through
+     terminates this worker and is reported through [done_], so that [stop]
+     rejects with it. When the last live worker dies, [jobs] is killed so that
+     queued and later calls are rejected with [Stopped] instead of waiting
+     forever. If waking the next caller waiting for room fails (its loop could
+     not be notified), the job taken runs all the same, since nobody else would
+     answer it, and then the exception terminates the worker in the same
+     way. *)
+  let worker jobs alive done_ () =
+    let rec work () =
+      match q_take_blocking jobs with
+      | None -> ()
+      | Some (job, next) ->
+          (match q_wake_reserved jobs next with
+          | () -> job.run ()
+          | exception exn ->
+              let bt = Printexc.get_raw_backtrace () in
+              job.run ();
+              Printexc.raise_with_backtrace exn bt);
+          work ()
+    in
+    match work () with
+    | () ->
+        ignore (Atomic.fetch_and_add alive (-1));
+        Ivar.resolve done_ ()
+    | exception exn ->
+        if Atomic.fetch_and_add alive (-1) = 1 then q_kill jobs;
+        Ivar.reject done_ exn
+
+  let create ?(capacity = 64) ?domains () =
+    if capacity < 1 then invalid_arg "Lwt_multicore.Workers.create";
+    let count =
+      match domains with
+      | Some n when n > 0 -> n
+      | Some _ -> invalid_arg "Lwt_multicore.Workers.create"
+      | None -> max 1 (Domain.recommended_domain_count () - 1)
+    in
+    let jobs = q_create ~capacity in
+    let alive = Atomic.make count in
+    let spawned = ref [] in
+    (try
+       for _ = 1 to count do
+         let done_ = Ivar.create () in
+         let d = Domain.spawn (worker jobs alive done_) in
+         spawned := (d, done_) :: !spawned
+       done
+     with exn ->
+       (* A domain could not be spawned: the others are stopped, so that none
+          waits for work forever. *)
+       let bt = Printexc.get_raw_backtrace () in
+       q_close jobs;
+       List.iter (fun (d, _) -> Domain.join d) !spawned;
+       Printexc.raise_with_backtrace exn bt);
+    {jobs; workers = Array.of_list (List.rev !spawned)}
+
+  let queue_length t =
+    Stdlib.Mutex.lock t.jobs.guard;
+    let n = t.jobs.size in
+    Stdlib.Mutex.unlock t.jobs.guard;
+    n
+
+  let is_stopped t =
+    Stdlib.Mutex.lock t.jobs.guard;
+    let closed = t.jobs.closed in
+    Stdlib.Mutex.unlock t.jobs.guard;
+    closed
+
+  let make_job f x =
+    let result = Ivar.create () in
+    let canceled = Atomic.make false in
+    (* Runs on a worker. The result travels as data. *)
+    let run () =
+      if not (Atomic.get canceled)
+      then
+        match f x with
+        | v -> ignore (Ivar.try_resolve result v)
+        | exception exn ->
+            let bt = Printexc.get_raw_backtrace () in
+            ignore (Ivar.try_reject result exn);
+            if not (Lwt.Exception_filter.run exn)
+            then Printexc.raise_with_backtrace exn bt
+    in
+    let fail exn = ignore (Ivar.try_reject result exn) in
+    result, canceled, {run; fail}
+
+  let detach t f x =
+    match self () with
+    | exception Loop_retired -> Lwt.fail Loop_retired
+    | _ ->
+        let result, canceled, job = make_job f x in
+        let p =
+          Lwt.bind
+            (handle_closed (q_push t.jobs job))
+            (fun () -> Ivar.await result)
+        in
+        Lwt.on_cancel p (fun () -> Atomic.set canceled true);
+        p
+
+  let try_detach t f x =
+    match self () with
+    | exception Loop_retired -> `Ok (Lwt.fail Loop_retired)
+    | _ -> (
+        let result, canceled, job = make_job f x in
+        match q_try_push t.jobs job with
+        | `Ok ->
+            let p = Ivar.await result in
+            Lwt.on_cancel p (fun () -> Atomic.set canceled true);
+            `Ok p
+        | `Full -> `Full
+        | `Closed -> `Stopped)
+
+  let stop t =
+    q_close t.jobs;
+    Lwt.join
+      (Array.to_list
+         (Array.map (fun (d, done_) -> await_and_join done_ d) t.workers))
+
+  let with_workers ?capacity ?domains f =
+    let w = create ?capacity ?domains () in
+    Lwt.finalize (fun () -> f w) (fun () -> Lwt.no_cancel (stop w))
 end

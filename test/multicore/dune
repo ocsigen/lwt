@@ -71,6 +71,26 @@
   (>= %{ocaml_version} "5.2"))
  (libraries lwt.unix lwt_multicore))
 
+(test
+ (name service)
+ (package lwt_multicore)
+ (modules service)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (libraries lwt.unix lwt_multicore))
+
+; An exit hook that stops a service: the process must exit.
+
+(test
+ (name exit_hooks)
+ (package lwt_multicore)
+ (modules exit_hooks)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
 ; An exit hook of a spawned domain that waits for another domain.
 
 (test
@@ -114,6 +134,31 @@
  (name departed_owner)
  (package lwt_multicore)
  (modules departed_owner)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; A service killed by a runtime exception.
+
+(test
+ (name service_fatal)
+ (package lwt_multicore)
+ (modules service_fatal)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; A service with several requests in flight that dies: each one gets the
+; exception, the later calls get Stopped.
+
+(test
+ (name service_concurrent_death)
+ (package lwt_multicore)
+ (modules service_concurrent_death)
  (build_if
   (>= %{ocaml_version} "5.2"))
  (enabled_if
@@ -271,12 +316,49 @@
   (<> %{os_type} "Win32"))
  (libraries lwt.unix lwt_multicore))
 
+; Canceling Service.stop does not block the calling loop.
+
+(test
+ (name shutdown_cancel)
+ (package lwt_multicore)
+ (modules shutdown_cancel)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
 ; Work posted after work that ends the loop runs at the next run.
 
 (test
  (name drain_exception)
  (package lwt_multicore)
  (modules drain_exception)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; A service whose loop cannot start: calls and shutdown are rejected.
+
+(test
+ (name service_no_loop)
+ (package lwt_multicore)
+ (modules service_no_loop)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; A service that dies while idle, with a request handed to its loop: the call
+; is rejected.
+
+(test
+ (name service_idle_death)
+ (package lwt_multicore)
+ (modules service_idle_death)
  (build_if
   (>= %{ocaml_version} "5.2"))
  (enabled_if
@@ -295,8 +377,8 @@
   (<> %{os_type} "Win32"))
  (libraries lwt.unix lwt_multicore))
 
-; A loop that stops itself, from its own loop: its loop ends, and a later
-; stop from another domain joins its domain.
+; A loop or a service that stops itself, from its own loop: its loop ends, and
+; a later stop from another domain joins its domain.
 
 (test
  (name self_stop)
@@ -338,6 +420,30 @@
  (name condition_mutex)
  (package lwt_multicore)
  (modules condition_mutex)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; The setup function of a service runs on its domain.
+
+(test
+ (name service_init)
+ (package lwt_multicore)
+ (modules service_init)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; Workers share one queue.
+
+(test
+ (name workers_sharing)
+ (package lwt_multicore)
+ (modules workers_sharing)
  (build_if
   (>= %{ocaml_version} "5.2"))
  (enabled_if
