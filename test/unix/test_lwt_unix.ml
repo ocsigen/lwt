@@ -124,6 +124,82 @@ let openfile_tests =
   ; test "openfile: null-byte rejection dirs" (fun () ->
       test_nullbyte "foo/\000../../../") ]
 
+(* These functions must reject a path containing a NUL byte, as the Unix
+   library does. Each path is an existing file or directory, or a fresh name,
+   followed by a NUL byte: without the check, C would act on the part before
+   the NUL byte. Each test removes the paths it made, and those a failing check
+   would have created. *)
+let nullbyte_path_tests =
+  let with_nul path = path ^ "\000.x" in
+  let track r path =
+    r := path :: !r;
+    path
+  in
+  let file r = track r (Test_unix.temp_file ()) in
+  let dir r = track r (Test_unix.temp_directory ()) in
+  let fresh r = track r (Test_unix.temp_name ()) in
+  let cleanup rf rd =
+    Lwt.join
+      [ Lwt_list.iter_p
+          (fun path ->
+             Lwt.catch
+               (fun () -> Lwt_unix.unlink path)
+               (function
+                 | Unix.Unix_error (Unix.ENOENT, _, _) -> Lwt.return_unit
+                 | exc -> Lwt.reraise exc))
+          !rf
+      ; Lwt_list.iter_p
+          (fun path ->
+             Lwt.catch
+               (fun () -> Lwt_unix.rmdir path)
+               (function
+                 | Unix.Unix_error (Unix.ENOENT, _, _) -> Lwt.return_unit
+                 | exc -> Lwt.reraise exc))
+          !rd ]
+  in
+  let rejects name f =
+    test
+      ("null-byte rejection: " ^ name)
+      ~only_if:(fun () -> not Sys.win32)
+      (fun () ->
+         let rf = ref [] in
+         let rd = ref [] in
+         Lwt.finalize
+           (fun () ->
+              Lwt.try_bind
+                (fun () -> f rf rd)
+                (fun () -> Lwt.return_false)
+                (function
+                  | Unix.Unix_error (Unix.ENOENT, _, _) -> Lwt.return_true
+                  | exc -> Lwt.reraise exc))
+           (fun () -> cleanup rf rd))
+  in
+  [ rejects "access" (fun rf _ -> Lwt_unix.access (with_nul (file rf)) [F_OK])
+  ; rejects "chdir" (fun _ _ -> Lwt_unix.chdir (with_nul "."))
+  ; rejects "chmod" (fun rf _ -> Lwt_unix.chmod (with_nul (file rf)) 0o600)
+  ; rejects "chown" (fun rf _ ->
+      Lwt_unix.chown (with_nul (file rf)) (Unix.getuid ()) (Unix.getgid ()))
+  ; rejects "chroot" (fun _ rd -> Lwt_unix.chroot (with_nul (dir rd)))
+  ; rejects "link: old path" (fun rf _ ->
+      Lwt_unix.link (with_nul (file rf)) (fresh rf))
+  ; rejects "link: new path" (fun rf _ ->
+      Lwt_unix.link (file rf) (with_nul (fresh rf)))
+  ; rejects "mkdir" (fun _ rd -> Lwt_unix.mkdir (with_nul (fresh rd)) 0o755)
+  ; rejects "mkfifo" (fun rf _ -> Lwt_unix.mkfifo (with_nul (fresh rf)) 0o600)
+  ; rejects "rename: old path" (fun rf _ ->
+      Lwt_unix.rename (with_nul (file rf)) (fresh rf))
+  ; rejects "rename: new path" (fun rf _ ->
+      Lwt_unix.rename (file rf) (with_nul (fresh rf)))
+  ; rejects "rmdir" (fun _ rd -> Lwt_unix.rmdir (with_nul (dir rd)))
+  ; rejects "symlink: target" (fun rf _ ->
+      Lwt_unix.symlink (with_nul (fresh rf)) (fresh rf))
+  ; rejects "symlink: link name" (fun rf _ ->
+      Lwt_unix.symlink (fresh rf) (with_nul (fresh rf)))
+  ; rejects "truncate" (fun rf _ -> Lwt_unix.truncate (with_nul (file rf)) 0)
+  ; rejects "LargeFile.truncate" (fun rf _ ->
+      Lwt_unix.LargeFile.truncate (with_nul (file rf)) 0L)
+  ; rejects "unlink" (fun rf _ -> Lwt_unix.unlink (with_nul (file rf))) ]
+
 let utimes_tests =
   [ test "utimes: basic" (fun () ->
       let temporary_file = Test_unix.temp_file () in
@@ -1028,8 +1104,8 @@ let dup_tests ~blocking =
 
 let suite =
   suite "lwt_unix"
-    (wait_tests @ openfile_tests @ utimes_tests @ readdir_tests
-   @ io_vectors_byte_count_tests @ readv_tests @ writev_tests
+    (wait_tests @ openfile_tests @ nullbyte_path_tests @ utimes_tests
+   @ readdir_tests @ io_vectors_byte_count_tests @ readv_tests @ writev_tests
    @ send_recv_msg_tests @ bind_tests @ dir_tests @ lwt_preemptive_tests
    @ lwt_user_tests @ pread_tests ~blocking:true
     @ pread_tests ~blocking:false
