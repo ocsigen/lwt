@@ -549,10 +549,16 @@ static void resize_notifications(void) {
   intnat *old_notifications = notifications;
   memcpy((void *)new_notifications, (void *)old_notifications,
          notification_count * sizeof(intnat));
-  /* The new buffer is in place before the old one is freed: a fork in between
-     must not leave the child a freed buffer. */
+  /* The new buffer is in place before its new size and before the old one is
+     freed: a fork in between must not leave the child with a freed buffer, nor
+     with the smaller buffer and the larger count. */
   notifications = new_notifications;
+#if defined(__GNUC__) || defined(__clang__)
+  __atomic_store_n(&notification_count, new_notification_count,
+                   __ATOMIC_RELEASE);
+#else
   notification_count = new_notification_count;
+#endif
   free(old_notifications);
 }
 
