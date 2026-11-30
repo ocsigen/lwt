@@ -36,12 +36,12 @@
 
 ====== Breaking changes ======
 
-  * Lwt_unix.on_signal: a handler that raises no longer keeps the other
-    handlers of the signal from running. Its exception goes to
-    Lwt.async_exception_hook, instead of out of Lwt_main.run. By default, the
-    hook prints the exception and exits the program. A program that caught
-    the exception around Lwt_main.run must now catch it in the handler, or
-    set the hook. (Vincent Balat)
+  * Lwt_unix.on_signal and Lwt_unix.on_signal_full: a handler that raises no
+    longer keeps the other handlers of the signal from running. Its exception
+    goes to Lwt.async_exception_hook, instead of out of Lwt_main.run. By
+    default, the hook prints the exception and exits the program. A program
+    that caught the exception around Lwt_main.run must now catch it in the
+    handler, or set the hook. (Vincent Balat)
 
 ====== Fixes ======
 
@@ -84,9 +84,11 @@
     wasm_of_ocaml: the kept events and signals stopped after a garbage
     collection. (Vincent Balat, #1168, ocsigen/js_of_ocaml#2583)
 
-  * Lwt_unix: when a notification handler (a signal handler, for example)
-    raises, the other notifications received at the same time are no longer
-    lost. They are handled the next time the loop runs. (Vincent Balat)
+  * Lwt_unix: when a notification handler raises (including a runtime
+    exception) or calls exit, the other notifications received at the same
+    time are no longer lost or overtaken by later ones. They are handled the
+    next time the loop runs, including in Lwt_main exit hooks.
+    (Vincent Balat, Jérôme Vouillon)
 
   * Lwt_unix.on_signal_full: each handler of a signal gets its own id.
     Previously they all got the id of the first one, so a handler that
