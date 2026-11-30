@@ -144,7 +144,12 @@ let run p =
     run p
   with
   | result -> finished (); result
-  | exception exn when Lwt.Exception_filter.run exn -> finished (); raise exn
+  | exception exn ->
+      (* Any exception, including the runtime's: the flag must be cleared, or
+         every later Lwt_main.run on this domain would report a nested call. *)
+      let bt = Printexc.get_raw_backtrace () in
+      finished ();
+      Printexc.raise_with_backtrace exn bt
 
 let rec call_hooks () =
   match Lwt_sequence.take_opt_l (exit_hooks ()) with

@@ -13,6 +13,7 @@
    ocaml_runtime_exc_5
    ocaml_runtime_exc_6
    set_engine
+   run_after_fatal
    domain_shared_lazies
    domain_exit_hooks
    domain_engines
@@ -399,4 +400,13 @@
  (modules signal_handler_id)
  (enabled_if
   (<> %{os_type} "Win32"))
+ (libraries lwt.unix))
+
+; Lwt_main.run and Lwt.wakeup_later after an exception that the filter lets
+; through.
+
+(test
+ (name run_after_fatal)
+ (package lwt)
+ (modules run_after_fatal)
  (libraries lwt.unix))
