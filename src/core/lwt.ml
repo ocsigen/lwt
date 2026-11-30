@@ -573,7 +573,7 @@ include Public_types
 module Basic_helpers : sig
   val identical : ('a, _, _) promise -> ('a, _, _) promise -> bool
   val underlying : ('a, 'u, 'c) promise -> ('a, underlying, 'c) promise
-  val read_underlying : ('a, 'u, 'c) promise -> ('a, underlying, 'c) promise
+  val read_underlying_state : ('a, 'u, 'c) promise -> ('a, underlying, 'c) state
 
   type ('a, 'u, 'c) state_changed =
     | State_may_have_changed of ('a, 'u, 'c) promise
@@ -623,18 +623,22 @@ end = struct
         if not (identical p'' p') then p.state <- Proxy p'';
         p''
 
-  (* [read_underlying p] is [underlying p], without shortening the chain of
-     proxies. It is for the functions that may read a promise of another
-     domain, such as [Lwt.state]: they must not write to it. *)
-  let rec read_underlying : type u c.
-    ('a, u, c) promise -> ('a, underlying, c) promise
+  (* [read_underlying_state p] returns the state of [p]'s underlying promise,
+     without shortening the chain of proxies and reading [p.state] only once at
+     each step. It is for functions that may read a promise of another domain,
+     such as [Lwt.state]: they must not write to [p], and must not re-read
+     [p.state] after checking that it is not a [Proxy] (another domain could
+     turn [p] into a [Proxy] in between, which would break the [underlying]
+     GADT invariant). *)
+  let rec read_underlying_state : type u c.
+    ('a, u, c) promise -> ('a, underlying, c) state
     =
    fun p ->
     match p.state with
-    | Fulfilled _ -> (p : (_, underlying, _) promise)
-    | Rejected _ -> p
-    | Pending _ -> p
-    | Proxy p' -> read_underlying p'
+    | Fulfilled _ as s -> s
+    | Rejected _ as s -> s
+    | Pending _ as s -> s
+    | Proxy p' -> read_underlying_state p'
 
   type ('a, 'u, 'c) state_changed =
     | State_may_have_changed of ('a, 'u, 'c) promise
@@ -3004,7 +3008,7 @@ end = struct
 
   let state p =
     let (Internal p) = to_internal_promise p in
-    match (read_underlying p).state with
+    match read_underlying_state p with
     | Fulfilled v -> Return v
     | Rejected exn -> Fail exn
     | Pending _ -> Sleep
@@ -3013,14 +3017,14 @@ end = struct
 
   let is_sleeping p =
     let (Internal p) = to_internal_promise p in
-    match (read_underlying p).state with
+    match read_underlying_state p with
     | Fulfilled _ -> false
     | Rejected _ -> false
     | Pending _ -> true
 
   let poll p =
     let (Internal p) = to_internal_promise p in
-    match (read_underlying p).state with
+    match read_underlying_state p with
     | Rejected e -> reraise e
     | Fulfilled v -> Some v
     | Pending _ -> None
