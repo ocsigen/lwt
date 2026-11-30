@@ -2259,24 +2259,48 @@ external init_notification :
 external send_notification : int -> unit = "lwt_unix_send_notification_stub"
 external recv_notifications : unit -> int array = "lwt_unix_recv_notifications"
 
+type pending_batch = {ids : int array; mutable next : int}
+
+(* Notifications already drained from the C buffer by [recv_notifications] that
+   have not been handled yet. Kept in FIFO order so that if a handler raises
+   (including a runtime exception), the notifications behind it are not lost
+   and stay ahead of notifications sent afterwards. Every batch in the queue
+   has [next < Array.length ids]. *)
+let pending_batches : pending_batch Queue.t = Queue.create ()
+
+(* Sentinel notification used only to make the notification descriptor readable
+   again when [pending_batches] still has unhandled notifications. *)
+let wakeup_notification = make_notification ignore
+
+let rec drain_pending_batches () =
+  match Queue.peek_opt pending_batches with
+  | None -> ()
+  | Some batch ->
+      let id = batch.ids.(batch.next) in
+      batch.next <- batch.next + 1;
+      if batch.next >= Array.length batch.ids
+      then ignore (Queue.take pending_batches);
+      call_notification id;
+      drain_pending_batches ()
+
 let handle_notifications _ =
   (* Process available notifications. [recv_notifications] empties the buffer,
-     so if a handler raises, the notifications not handled yet are sent again
-     before the exception is re-raised. Otherwise a job completion or a
-     signal would be lost. This holds for every exception, including one that
-     the filter lets through: the loop may run again after it, if only for the
-     exit hooks. *)
+     so the batch is queued before handlers run. If a handler raises, the
+     notification descriptor is woken up so the remaining notifications run the
+     next time the loop runs. This holds for every exception, including one
+     that the filter lets through: the loop may run again after it, if only for
+     the exit hooks. [send_notification] runs before
+     [Printexc.get_raw_backtrace] so an allocation failure on [Out_of_memory]
+     cannot prevent waking the loop. *)
   let ids = recv_notifications () in
-  Array.iteri
-    (fun i id ->
-       try call_notification id
-       with exn ->
-         let bt = Printexc.get_raw_backtrace () in
-         for j = i + 1 to Array.length ids - 1 do
-           send_notification ids.(j)
-         done;
-         Printexc.raise_with_backtrace exn bt)
-    ids
+  if Array.exists (fun id -> id <> wakeup_notification) ids
+  then Queue.add {ids; next = 0} pending_batches;
+  try drain_pending_batches ()
+  with exn ->
+    if not (Queue.is_empty pending_batches)
+    then send_notification wakeup_notification;
+    let bt = Printexc.get_raw_backtrace () in
+    Printexc.raise_with_backtrace exn bt
 
 let event_notifications =
   ref (Lwt_engine.on_readable (init_notification ()) handle_notifications)
@@ -2387,6 +2411,8 @@ let fork () =
       Lwt_engine.fork ();
       (* Reset threading. *)
       reset_after_fork ();
+      (* Drop any notifications left from the parent's current batch. *)
+      Queue.clear pending_batches;
       (* Stop the old event for notifications. *)
       Lwt_engine.stop_event !event_notifications;
       (* Reinitialise the notification system. *)
