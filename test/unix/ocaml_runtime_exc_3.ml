@@ -5,10 +5,8 @@
 let () = Lwt.Exception_filter.(set handle_all_except_runtime)
 
 (* OCaml runtime exceptions (out-of-memory, stack-overflow) are fatal in a
-   different way than other exceptions and they leave the Lwt main loop in an
-   inconsistent state where it cannot be restarted. Indeed, attempting to call
-   [Lwt_main.run] again after it has crashed with a runtime exception causes a
-   "Nested calls to Lwt_main.run are not allowed" error.
+   different way than other exceptions, and they may leave Lwt in an
+   inconsistent state: the callbacks they interrupted never finish.
 
    For this reason, we run this test as its own executable rather than as part
    of a larger suite. *)
