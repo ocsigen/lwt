@@ -674,14 +674,24 @@ value lwt_unix_send_notification_stub(value id) {
   return Val_unit;
 }
 
-/* The size of the buffer that notification [id] goes to, for the tests:
-   signal_full_buffer checks with it that the signal handler does not grow the
-   buffer. There is one buffer, so [id] only says which notification the test
-   has. Read without the mutex, which is enough for a test: a sender may change
-   the size meanwhile, and the test then reads the old size or the new one. */
-value lwt_unix_notification_buffer_size(value id) {
+/* The size of the buffer that notification [id] goes to, for the tests
+   (signal_full_buffer and notification_growth). There is one buffer, so [id]
+   only says which notification the test has. */
+CAMLprim value lwt_unix_notification_buffer_size(value id) {
+  long count;
+#if !defined(LWT_ON_WINDOWS)
+  sigset_t new_mask, old_mask;
+  sigfillset(&new_mask);
+  pthread_sigmask(SIG_SETMASK, &new_mask, &old_mask);
+#endif
   (void)id;
-  return Val_long(notification_count);
+  lwt_unix_mutex_lock(&notification_mutex);
+  count = notification_count;
+  lwt_unix_mutex_unlock(&notification_mutex);
+#if !defined(LWT_ON_WINDOWS)
+  pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
+#endif
+  return Val_long(count);
 }
 
 /* How many signals the handler marked pending instead of buffering them. Under
