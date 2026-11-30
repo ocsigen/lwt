@@ -761,12 +761,6 @@ value lwt_unix_init_notification(void) {
     case NOTIFICATION_MODE_EVENTFD:
 #endif
     case NOTIFICATION_MODE_PIPE:
-      /* The child of a fork. A thread of the parent, such as a worker sending
-         a job completion, may have held the mutex at fork time. That thread
-         does not exist in the child, so the mutex would stay locked, and the
-         first send or receive of the child would block forever. */
-      lwt_unix_mutex_init(&notification_mutex);
-      break;
     case NOTIFICATION_MODE_NONE:
       break;
     default:
@@ -799,18 +793,26 @@ value lwt_unix_init_notification(void) {
      the parent's descriptor, and later senders would see the buffer non-empty
      and write none: the child's loop would never wake up again.
 
-     The switch is made with every signal blocked, as senders do around the
-     buffer: a signal handler running in the middle would write to a
-     descriptor about to be closed, and leave an id in the buffer with no
-     wake-up. No mutex: the child has a single thread here, and a thread of the
-     parent may have held it at the fork. */
+     In the child of a fork, a thread of the parent, such as a worker sending
+     a job completion, may also have held the mutex at fork time. That thread
+     does not exist in the child, so the mutex would stay locked, and the
+     first send or receive of the child would block forever.
+
+     The switch and mutex reinitialization are made with every signal blocked,
+     as senders do around the buffer: a signal handler running in the middle
+     would otherwise see a half-initialized mutex, or write to a descriptor
+     about to be closed and leave an id in the buffer with no wake-up. */
   sigfillset(&new_mask);
   pthread_sigmask(SIG_SETMASK, &new_mask, &old_mask);
   old_mode = notification_mode;
 #if defined(HAVE_EVENTFD)
-  if (old_mode == NOTIFICATION_MODE_EVENTFD) old_fds[0] = notification_fd;
+  if (old_mode == NOTIFICATION_MODE_EVENTFD) {
+    lwt_unix_mutex_init(&notification_mutex);
+    old_fds[0] = notification_fd;
+  }
 #endif
   if (old_mode == NOTIFICATION_MODE_PIPE) {
+    lwt_unix_mutex_init(&notification_mutex);
     old_fds[0] = notification_fds[0];
     old_fds[1] = notification_fds[1];
   }
