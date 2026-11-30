@@ -29,6 +29,7 @@
    notification_growth
    notification_batch
    notification_fatal
+   notification_exit
    signal_action_raises
    signal_handler_id)))
 
@@ -256,6 +257,15 @@
  (name notification_fatal)
  (package lwt)
  (modules notification_fatal)
+ (libraries lwt.unix))
+
+; A notification handler that calls exit does not lose the rest of its batch
+; either: exit runs the exit hooks synchronously without unwinding.
+
+(test
+ (name notification_exit)
+ (package lwt)
+ (modules notification_exit)
  (libraries lwt.unix))
 
 ; A signal handler that raises does not keep the next ones from running. Uses

@@ -2263,14 +2263,19 @@ type pending_batch = {ids : int array; mutable next : int}
 
 (* Notifications already drained from the C buffer by [recv_notifications] that
    have not been handled yet. Kept in FIFO order so that if a handler raises
-   (including a runtime exception), the notifications behind it are not lost
-   and stay ahead of notifications sent afterwards. Every batch in the queue
-   has [next < Array.length ids]. *)
+   (including a runtime exception) or calls [exit] (which runs [Lwt_main] exit
+   hooks in the loop), the notifications behind it are not lost and stay ahead
+   of notifications sent afterwards. Every batch in the queue has
+   [next < Array.length ids]. *)
 let pending_batches : pending_batch Queue.t = Queue.create ()
 
 (* Sentinel notification used only to make the notification descriptor readable
    again when [pending_batches] still has unhandled notifications. *)
 let wakeup_notification = make_notification ignore
+
+let wake_pending_notifications () =
+  if is_notification_owner () && not (Queue.is_empty pending_batches)
+  then send_notification wakeup_notification
 
 let rec drain_pending_batches () =
   match Queue.peek_opt pending_batches with

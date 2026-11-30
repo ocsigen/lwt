@@ -1600,3 +1600,12 @@ val check_notification_owner : unit -> unit
     called on the domain that initialized this module.
 
     {!Lwt_preemptive} uses it. *)
+
+val wake_pending_notifications : unit -> unit
+[@@alert trespassing "Internal to the Lwt packages, keep away."]
+(** [wake_pending_notifications ()] wakes the notification descriptor if the
+    current domain owns it and notifications drained from the buffer have not
+    all been handled yet.
+
+    For internal use: {!Lwt_main} calls it before running exit hooks, in case
+    [Stdlib.exit] was called from a notification handler. *)
