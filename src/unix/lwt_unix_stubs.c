@@ -600,14 +600,17 @@ static intnat *grow_notifications(void) {
    for the caller to report once the lock is released and the signal mask
    restored.
 
-   [signum] is the signal being handled, or -1 for an ordinary send. The
-   Windows Ctrl+C handler passes SIGINT too: it runs on a console thread,
-   without the runtime lock, so it may not raise either. A signal handler may
-   neither allocate nor raise. So with a full buffer it marks the
-   signal pending instead of growing the buffer, and recv_notifications adds
-   the signal's notification. No wake-up is needed then, as a notification is
-   already pending. Several deliveries of one signal merge into one, as POSIX
-   does with pending signals. */
+   [signum] is the signal being handled, or -1 for an ordinary send. Callers
+   without the runtime lock (signal handlers, worker threads, and the Windows
+   Ctrl+C console handler) call this function instead of
+   [lwt_unix_send_notification] so that a wake-up error does not raise. A
+   signal handler may not allocate either, so with a full buffer and
+   [signum >= 0] it marks the signal pending instead of growing the buffer,
+   and recv_notifications adds the signal's notification. The Windows Ctrl+C
+   handler passes SIGINT too, so repeated Ctrl+C events merge when the buffer
+   is full. No wake-up is needed then, as a notification is already pending.
+   Several deliveries of one signal merge into one, as POSIX does with pending
+   signals. */
 static int send_notification(intnat id, int signum) {
   int ret;
   int error = 0;
