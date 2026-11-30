@@ -71,8 +71,15 @@ let () =
     (buffer_size id = cells);
   (* The buffer is full: release every reader at once. *)
   let writer = Unix.openfile fifo [Unix.O_WRONLY] 0 in
-  (* Let the readers send their notifications before the loop runs. *)
-  Unix.sleepf 0.2;
+  (* Let the readers grow the buffer before the loop runs. *)
+  let rec wait_for_growth n =
+    if buffer_size id > cells || n = 0
+    then ()
+    else (
+      Unix.sleepf 0.01;
+      wait_for_growth (n - 1))
+  in
+  wait_for_growth 500;
   check "the readers grew the buffer before the loop ran"
     (buffer_size id > cells);
   let all_opened =
