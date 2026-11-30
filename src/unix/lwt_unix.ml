@@ -2263,12 +2263,14 @@ let handle_notifications _ =
   (* Process available notifications. [recv_notifications] empties the buffer,
      so if a handler raises, the notifications not handled yet are sent again
      before the exception is re-raised. Otherwise a job completion or a
-     signal would be lost. *)
+     signal would be lost. This holds for every exception, including one that
+     the filter lets through: the loop may run again after it, if only for the
+     exit hooks. *)
   let ids = recv_notifications () in
   Array.iteri
     (fun i id ->
        try call_notification id
-       with exn when Lwt.Exception_filter.run exn ->
+       with exn ->
          let bt = Printexc.get_raw_backtrace () in
          for j = i + 1 to Array.length ids - 1 do
            send_notification ids.(j)

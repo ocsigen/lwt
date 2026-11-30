@@ -28,6 +28,7 @@
    signal_full_buffer
    notification_growth
    notification_batch
+   notification_fatal
    signal_action_raises
    signal_handler_id)))
 
@@ -246,6 +247,15 @@
  (name notification_batch)
  (package lwt)
  (modules notification_batch)
+ (libraries lwt.unix))
+
+; A notification handler that raises a runtime exception does not lose the
+; rest of its batch either: the exit hooks run the loop again.
+
+(test
+ (name notification_fatal)
+ (package lwt)
+ (modules notification_fatal)
  (libraries lwt.unix))
 
 ; A signal handler that raises does not keep the next ones from running. Uses
