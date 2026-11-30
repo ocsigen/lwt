@@ -5,7 +5,7 @@
   * (backport from 6.1.4) Lwt_unix: access, chdir, chmod, chown, chroot, link,
     mkdir, mkfifo, rename, rmdir, symlink, truncate, LargeFile.truncate and
     unlink also reject paths containing a NUL byte, which the fix for #1124
-    missed. (Cuihtlauac Alvarado, #1154)
+    missed. (Cuihtlauac Alvarado, #1154, #1155)
 
 ===== 5.10.2 =====
 
