@@ -710,10 +710,10 @@ value lwt_unix_init_notification(void) {
 
 #else /* defined(LWT_ON_WINDOWS) */
 
-static void set_close_on_exec(int fd) {
+static int set_close_on_exec(int fd) {
   int flags = fcntl(fd, F_GETFD, 0);
-  if (flags == -1 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == -1)
-    uerror("set_close_on_exec", Nothing);
+  if (flags == -1 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == -1) return -1;
+  return 0;
 }
 
 #if defined(HAVE_EVENTFD)
@@ -750,6 +750,7 @@ value lwt_unix_init_notification(void) {
   int (*new_recv)(void);
   int new_fds[2] = {-1, -1};
   int old_fds[2] = {-1, -1};
+  int close_error = 0;
   sigset_t new_mask, old_mask;
 
   switch (notification_mode) {
@@ -772,16 +773,25 @@ value lwt_unix_init_notification(void) {
 #if defined(HAVE_EVENTFD)
   new_fds[0] = eventfd(0, 0);
   if (new_fds[0] != -1) {
+    if (set_close_on_exec(new_fds[0]) == -1) {
+      int error = errno;
+      close(new_fds[0]);
+      unix_error(error, "set_close_on_exec", Nothing);
+    }
     new_mode = NOTIFICATION_MODE_EVENTFD;
     new_send = eventfd_notification_send;
     new_recv = eventfd_notification_recv;
-    set_close_on_exec(new_fds[0]);
   } else
 #endif
   {
     if (pipe(new_fds) == -1) uerror("pipe", Nothing);
-    set_close_on_exec(new_fds[0]);
-    set_close_on_exec(new_fds[1]);
+    if (set_close_on_exec(new_fds[0]) == -1 ||
+        set_close_on_exec(new_fds[1]) == -1) {
+      int error = errno;
+      close(new_fds[0]);
+      close(new_fds[1]);
+      unix_error(error, "set_close_on_exec", Nothing);
+    }
     new_mode = NOTIFICATION_MODE_PIPE;
     new_send = pipe_notification_send;
     new_recv = pipe_notification_recv;
@@ -830,8 +840,10 @@ value lwt_unix_init_notification(void) {
   pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
 
   /* Nothing writes to the old descriptors any more. */
-  if (old_fds[0] != -1 && close(old_fds[0]) == -1) uerror("close", Nothing);
-  if (old_fds[1] != -1 && close(old_fds[1]) == -1) uerror("close", Nothing);
+  if (old_fds[0] != -1 && close(old_fds[0]) == -1) close_error = errno;
+  if (old_fds[1] != -1 && close(old_fds[1]) == -1 && close_error == 0)
+    close_error = errno;
+  if (close_error != 0) unix_error(close_error, "close", Nothing);
   return Val_int(new_fds[0]);
 }
 
