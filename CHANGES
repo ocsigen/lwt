@@ -105,6 +105,9 @@
     Previously they all got the id of the first one, so a handler that
     disabled itself disabled the first one instead. (Vincent Balat)
 
+  * Lwt_main.run can be called again after an exception that the exception
+    filter lets through, such as Stack_overflow, has escaped it.
+
 ===== 6.1.3 =====
 
 ====== Changes ======
