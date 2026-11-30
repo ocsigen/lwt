@@ -263,11 +263,9 @@ void lwt_unix_free_job(lwt_unix_job job);
 /* Raises Unix.Unix_error (ENOENT, FUNC, ARG) if the OCaml string ARG
    contains a NUL byte, as the Unix library does. Without this check, C
    would see ARG truncated at its first NUL byte. */
-#define LWT_UNIX_CHECK_STRING(FUNC, ARG)  \
-    do {                                   \
-      if (! caml_string_is_c_safe(ARG))    \
-        unix_error(ENOENT, #FUNC, ARG);    \
-    } while (0)
+#define LWT_UNIX_CHECK_STRING(FUNC, ARG)   \
+    if (! caml_string_is_c_safe(ARG))      \
+        unix_error(ENOENT, #FUNC, ARG)
 
 /* Same as LWT_UNIX_INIT_JOB, but also stores a string argument named
    ARG at the end of the job structure. The offset of the copied
