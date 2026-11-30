@@ -36,6 +36,9 @@
 
 ====== Fixes ======
 
+  * Configuration on Cygwin now sets the correct flags for linking. (Kate
+    Deplaix, #1081, #1119)
+
   * Make the Lwt.key storage thread-safe.
 
   * Lwt_unix.mcast_set_loop and Lwt_unix.mcast_set_ttl failed with EINVAL on
