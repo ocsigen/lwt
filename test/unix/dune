@@ -13,6 +13,8 @@
    ocaml_runtime_exc_5
    ocaml_runtime_exc_6
    set_engine
+   run_after_fatal
+   exit_after_fatal
    domain_shared_lazies
    domain_exit_hooks
    domain_engines
@@ -199,3 +201,21 @@
  (name notification_reentry)
  (libraries lwt lwt.unix threads)
  (modules notification_reentry))
+
+; Lwt_main.run and Lwt.wakeup_later after an exception that the filter lets
+; through.
+
+(test
+ (name run_after_fatal)
+ (package lwt)
+ (modules run_after_fatal)
+ (libraries lwt.unix))
+
+; A program must still exit, and flush Lwt_io.stdout, after a Stack_overflow
+; has escaped Lwt_main.run.
+
+(test
+ (name exit_after_fatal)
+ (package lwt)
+ (modules exit_after_fatal)
+ (libraries lwt.unix threads))

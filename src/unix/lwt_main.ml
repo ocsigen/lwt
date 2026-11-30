@@ -143,7 +143,10 @@ let run p =
     run p
   with
   | result -> finished (); result
-  | exception exn when Lwt.Exception_filter.run exn -> finished (); raise exn
+  | exception exn ->
+      let bt = Printexc.get_raw_backtrace () in
+      finished ();
+      Printexc.raise_with_backtrace exn bt
 
 let rec call_hooks () =
   match Lwt_sequence.take_opt_l (exit_hooks ()) with

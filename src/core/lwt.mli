@@ -2037,8 +2037,10 @@ module Exception_filter : sig
       already exhausted, and stopping is usually safer.
 
       Note that with this filter the runtime exceptions leave the Lwt internal
-      state inconsistent. For this reason, you will not be able to call
-      [Lwt_main.run] again after such an exception has escaped [Lwt_main.run]. *)
+      state inconsistent: the callbacks they interrupted never finish, and the
+      callbacks deferred at that time, for example by [Lwt.wakeup_later], run
+      only the next time a promise is resolved. [Lwt_main.run] can still be
+      called again after such an exception has escaped it. *)
 
   val set : t -> unit
   (** [set] sets the given exception filter globally. You should call this

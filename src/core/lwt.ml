@@ -1307,25 +1307,47 @@ end = struct
     let storage_snapshot = sched.current_storage in
     storage_snapshot
 
-  let leave_resolution_loop sched (storage_snapshot : Lwt_storage.t) : unit =
-    if sched.current_callback_nesting_depth = 1
-    then begin
-      while not (Queue.is_empty sched.deferred_callbacks) do
-        let (Deferred (callbacks, result)) =
-          Queue.pop sched.deferred_callbacks
-        in
-        run_callbacks sched callbacks result
-      done
-    end;
+  let exit_resolution_loop sched (storage_snapshot : Lwt_storage.t) : unit =
     sched.current_callback_nesting_depth <-
       sched.current_callback_nesting_depth - 1;
     sched.current_storage <- storage_snapshot
 
+  let run_deferred_callbacks sched =
+    while not (Queue.is_empty sched.deferred_callbacks) do
+      let (Deferred (callbacks, result)) = Queue.pop sched.deferred_callbacks in
+      run_callbacks sched callbacks result
+    done
+
+  (* An exception that the filter lets through, such as [Stack_overflow], must
+     not leave the depth raised. Otherwise, after [Lwt_main.run] is called
+     again, the callbacks deferred later would never run. *)
+  let exit_resolution_loop_and_run_deferred
+        sched
+        (storage_snapshot : Lwt_storage.t) : unit
+    =
+    if sched.current_callback_nesting_depth = 1
+    then
+      begin match run_deferred_callbacks sched with
+      | () -> exit_resolution_loop sched storage_snapshot
+      | exception exn ->
+          let bt = Printexc.get_raw_backtrace () in
+          exit_resolution_loop sched storage_snapshot;
+          Printexc.raise_with_backtrace exn bt
+      end
+    else exit_resolution_loop sched storage_snapshot
+
   let run_in_resolution_loop sched f =
     let storage_snapshot = enter_resolution_loop sched in
-    let result = f () in
-    leave_resolution_loop sched storage_snapshot;
-    result
+    match f () with
+    | result ->
+        exit_resolution_loop_and_run_deferred sched storage_snapshot;
+        result
+    | exception exn ->
+        (* The deferred callbacks are left for the next time the loop is
+           left. *)
+        let bt = Printexc.get_raw_backtrace () in
+        exit_resolution_loop sched storage_snapshot;
+        Printexc.raise_with_backtrace exn bt
 
   (* This is basically a hack to fix https://github.com/ocsigen/lwt/issues/48.
      If currently resolving promises, it immediately exits all recursive
@@ -1336,7 +1358,7 @@ end = struct
   let abandon_wakeups () =
     let sched = self_sched () in
     if sched.current_callback_nesting_depth <> 0
-    then leave_resolution_loop sched Lwt_storage.empty
+    then exit_resolution_loop_and_run_deferred sched Lwt_storage.empty
 
   let run_callbacks_or_defer_them
         ?(allow_deferring = true)

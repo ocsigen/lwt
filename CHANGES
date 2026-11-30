@@ -47,6 +47,10 @@
     containing a NUL byte, which the fix for #1124 missed.
     (Cuihtlauac Alvarado, #1154, #1155)
 
+  * Lwt_main.run can be called again after an exception that the exception
+    filter lets through, such as Stack_overflow, has escaped it.
+    (Vincent Balat, Jérôme Vouillon, #1163)
+
 ===== 6.1.3 =====
 
 ====== Changes ======
