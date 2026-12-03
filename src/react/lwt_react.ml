@@ -6,6 +6,22 @@ open Lwt.Infix
 type 'a event = 'a React.event
 type 'a signal = 'a React.signal
 
+(* React keeps only weak references to the dependents of an event or a
+   signal, so [keep] creates a dependent and stores it in a ref. This ref is
+   only read to be written again, so js_of_ocaml and wasm_of_ocaml remove the
+   stores as dead code (ocsigen/js_of_ocaml#2583).
+
+   [keep_alive r] adds a real read of [r] at exit. A read alone would be
+   removed too, so its result decides whether to call [print_string ""]. The
+   compiler must assume that this call has an effect, so it keeps the call,
+   the read and the stores. Nothing is printed, and [Sys_error] is caught in
+   case stdout is already closed. With js_of_ocaml, [at_exit] functions run
+   when the main program returns, not when the page closes. This does not
+   matter: the read only has to be in the code. *)
+let keep_alive r =
+  at_exit (fun () ->
+    if !r == [] then try print_string "" with Sys_error _ -> ())
+
 module E = struct
   include React.E
 
@@ -108,6 +124,7 @@ module E = struct
         switch never event
 
   let keeped = ref []
+  let () = keep_alive keeped
   let keep e = keeped := map ignore e :: !keeped
 
   (* +---------------------------------------------------------------+
@@ -375,6 +392,7 @@ module S = struct
     hold ?eq (value s) (E.select [iter; event])
 
   let keeped = ref []
+  let () = keep_alive keeped
   let keep s = keeped := map ignore s :: !keeped
 
   (* +---------------------------------------------------------------+

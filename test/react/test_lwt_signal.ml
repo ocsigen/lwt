@@ -56,4 +56,12 @@ let suite =
           Gc.full_major ();
           let check2 = !finalizer_ran = true in
           Lwt.return (check1 && check2)
+        end
+    ; test "keep" begin fun () ->
+          let s, set = React.S.create 0 in
+          let l = ref [] in
+          Lwt_react.S.keep (React.S.map (fun x -> l := x :: !l) s);
+          Gc.full_major ();
+          set 1;
+          Lwt.return (!l = [1; 0])
         end ]
