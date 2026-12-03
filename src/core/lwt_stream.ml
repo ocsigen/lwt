@@ -244,6 +244,13 @@ let notify_pusher info last =
   info.pushb_push_wakener <- wakener;
   Lwt.wakeup_later old_wakener ()
 
+(* Whether a push is blocked, waiting for a free place. A canceled push keeps
+   its element in [pushb_pending] until its handler runs, and a callback that
+   the same [Lwt.cancel] runs before that handler can read the stream. That
+   element must not enter the stream. *)
+let has_pending_push info =
+  info.pushb_pending <> None && Lwt.is_sleeping info.pushb_push_waiter
+
 class ['a] bounded_push_impl (info : 'a push_bounded) wakener_cell last close
   (owner : Lwt_dls.token) =
   object
@@ -254,7 +261,7 @@ class ['a] bounded_push_impl (info : 'a push_bounded) wakener_cell last close
       check_owner owner;
       if size < 0 then invalid_arg "Lwt_stream.bounded_push#resize";
       info.pushb_size <- size;
-      if info.pushb_count < info.pushb_size && info.pushb_pending <> None
+      if info.pushb_count < info.pushb_size && has_pending_push info
       then begin
         info.pushb_count <- info.pushb_count + 1;
         notify_pusher info last
@@ -409,9 +416,9 @@ let consume s node =
     s.node <- node.next;
     match s.source with
     | Push_bounded info ->
-        if info.pushb_pending = None
-        then info.pushb_count <- info.pushb_count - 1
-        else notify_pusher info s.last
+        if has_pending_push info
+        then notify_pusher info s.last
+        else info.pushb_count <- info.pushb_count - 1
     | From _ | From_direct _ | Push _ -> ()
   end
 
