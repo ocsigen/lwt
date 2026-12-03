@@ -1805,6 +1805,9 @@ Lwt.on_cancel p (fun () -> Lwt_sequence.remove node);
 p
 ]}
 
+    except that, when [p] is canceled, [node] leaves [sequence] before any
+    callback runs.
+
     @deprecated Use of this function is discouraged for two reasons:
 
     - {!Lwt_sequence} should not be used outside Lwt.

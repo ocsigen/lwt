@@ -1472,6 +1472,27 @@ end = struct
           canceled_result;
         run_canceled_callbacks sched rest
 
+  (* A promise made by [add_task_r] or [add_task_l] leaves its sequence when it
+     is canceled. [cancel] takes it out as soon as it sets the state, before
+     running any callback: a cancel callback, of this promise or of another one
+     canceled by the same call, could otherwise find it there, still waiting,
+     and resolve it in vain (an [Lwt_mutex.unlock] would hand it the mutex). The
+     cancel callback that removes it again later does nothing. In constant
+     stack, as [run_cancel_callbacks]: the tree can be deep. *)
+  let remove_sequence_nodes fs =
+    let rec iter_callback_list fs rest =
+      match fs with
+      | Cancel_callback_list_empty | Cancel_callback_list_callback _ ->
+          iter_list rest
+      | Cancel_callback_list_remove_sequence_node node ->
+          Lwt_sequence.remove node; iter_list rest
+      | Cancel_callback_list_concat (fs, fs') ->
+          iter_callback_list fs (fs' :: rest)
+    and iter_list rest =
+      match rest with [] -> () | fs :: rest -> iter_callback_list fs rest
+    in
+    iter_callback_list fs []
+
   (* Note that this function deviates from the "ideal" callback deferral
      behavior: it runs callbacks directly on the current stack. It should
      therefore be possible to cause a stack overflow using this function. *)
@@ -1511,6 +1532,7 @@ end = struct
                   set_promise_state p canceled_result
                 in
                 ignore p;
+                remove_sequence_nodes callbacks.cancel_callbacks;
                 Packed callbacks :: callbacks_accumulator
             | Propagate_cancel_to_one p' ->
                 cancel_and_collect_callbacks sched callbacks_accumulator p'

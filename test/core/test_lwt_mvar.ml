@@ -71,4 +71,28 @@ let suite =
           Lwt.return
             (Lwt.state (Lwt_mvar.take y) = Lwt.Return 1
             && Lwt.state (Lwt_mvar.take y) = Lwt.Sleep)
+        end
+    ; test "a canceled reader is not handed the value of a put" begin fun () ->
+          (* The value is put by a callback run by the cancel that cancels the
+             reader: of the reader itself, or of another promise canceled with
+             it. The reader must have left the queue by then, or the value is
+             handed to it in vain, and lost. *)
+          let kept_by_put cancel_with =
+            let mvar = Lwt_mvar.create_empty () in
+            let reader = Lwt_mvar.take mvar in
+            cancel_with reader (fun () -> ignore (Lwt_mvar.put mvar 5));
+            Lwt_mvar.take_available mvar = Some 5
+          in
+          let with_another order reader put =
+            let a, _ = Lwt.task () in
+            Lwt.on_cancel a put;
+            Lwt.cancel (Lwt.join (order (Lwt.map ignore reader) a))
+          in
+          let by_itself reader put =
+            Lwt.on_cancel reader put; Lwt.cancel reader
+          in
+          Lwt.return
+            (kept_by_put (with_another (fun r a -> [r; a]))
+            && kept_by_put (with_another (fun r a -> [a; r]))
+            && kept_by_put by_itself)
         end ]
