@@ -725,37 +725,81 @@ module Workers : sig
       whose system thread shares the runtime lock of its domain, workers run
       the work in parallel with the calling domain. The workers take jobs from
       one shared bounded queue without running an Lwt loop of their own, so a
-      free worker takes the next job. *)
+      free worker takes the next job.
+
+      The work can also run on a pool that the program already has, such as
+      one of Moonpool, instead of on domains of its own: see [run] in
+      {!create}. *)
 
   type t
 
-  val create : ?capacity:int -> ?domains:int -> unit -> t
+  val create :
+     ?capacity:int
+    -> ?domains:int
+    -> ?run:((unit -> unit) -> unit)
+    -> unit
+    -> t
   (** [create ()] spawns [domains] worker domains. The default is one fewer
       than {!Domain.recommended_domain_count}, and at least 1, since the
       calling domain has work of its own. [capacity] is the number of jobs
-      that can wait for a worker, 64 by default.
+      that can wait to start, 64 by default.
 
       This default suits a program with one Lwt loop. With several loops, or
       with services, give a smaller [domains]. Together, the loops, the
       services and the workers should not be more than
       [Domain.recommended_domain_count ()].
 
-      @raise Invalid_argument if [domains] is given and is not positive, or if
-      [capacity] is less than 1.
+      [create ~run ()] spawns no domain, and runs the jobs on an existing pool
+      instead. For each job that it queues, it calls [run task] once, where
+      [task] takes the next queued job and runs it. With Moonpool, give
+      [~run:(Moonpool.run_async pool)]. [run] is called from the domain that
+      called {!detach}, maybe on its loop, so it must not block. It must run
+      [task] once, on any domain or thread, now or later. If it runs [task]
+      at once, [run] may be called again before it returns, from inside
+      [task]: taking a job makes room for a caller waiting for it, whose job
+      may then be queued at once. [task] does not wait for work, so it does
+      not hold a thread of the pool. The pool decides how many jobs run at
+      once. A thread of the pool that runs on the domain of an Lwt loop
+      shares its runtime lock, so the jobs it runs delay that loop. With
+      [run]:
+
+      - If [f x] raises an exception that {!Lwt.Exception_filter} does not
+        handle, [task] raises it again, after rejecting the call with it, so
+        that the pool handles it, and {!stop} rejects with it. Later jobs
+        still run. If [task] runs inside [run] (as with
+        [Moonpool.Immediate_runner]), [run] may raise it again in turn: the
+        call has been rejected already.
+      - If [run] raises before [task] starts (for example because the pool
+        was shut down), the workers are stopped: the call whose [task] was
+        refused is rejected with {!Stopped}, and so are the callers waiting
+        for room and later calls. The jobs already given to the pool still
+        run, and {!stop} rejects with that exception. A [run] that hands
+        [task] to another thread and then raises may do so before or after
+        [task] starts.
+      - If [run] raises after [task] started, {!stop} rejects with that
+        exception, and nothing else changes.
+      - A job whose [task] the pool drops without running it is never
+        answered, and {!stop} waits for it forever.
+
+      @raise Invalid_argument if [domains] is given and is not positive, if
+      both [domains] and [run] are given, or if [capacity] is less than 1.
       @raise Failure if a domain cannot be spawned. *)
 
   val detach : t -> ('a -> 'b) -> 'a -> 'b Lwt.t
-  (** [detach t f x] runs [f x] on one of the worker domains, and gives
-      back the result as a local promise. An exception becomes a rejection. If
-      [f x] raises an exception that {!Lwt.Exception_filter} does not handle
-      (by default, a runtime exception such as [Stack_overflow]), the call is
-      rejected with it and that worker terminates. If all workers have died,
-      the calls still queued and later calls are rejected with {!Stopped}.
+  (** [detach t f x] runs [f x] on one of the worker domains, or on the pool
+      given as [run] to {!create}, and gives back the result as a local
+      promise. An exception becomes a rejection. If [f x] raises an exception
+      that {!Lwt.Exception_filter} does not handle (by default, a runtime
+      exception such as [Stack_overflow]), the call is rejected with it. A
+      worker domain then terminates, and if all workers have died, the calls
+      still queued and later calls are rejected with {!Stopped}. With [run],
+      later jobs still run: see {!create}.
 
-      [f] runs on another domain, so it must not use the promises, channels,
-      mutexes or file descriptors of the caller. Give it data, and get data
-      back. The ownership check refuses the rest. [f] is a plain function and
-      cannot wait for a promise. For work that waits, use a {!Service}.
+      [f] runs on another domain, or wherever [run] runs it, so it must not
+      use the promises, channels, mutexes or file descriptors of the caller.
+      Give it data, and get data back. The ownership check refuses the rest.
+      [f] is a plain function and cannot wait for a promise. For work that
+      waits, use a {!Service}.
 
       If the promise is canceled before a worker starts running [f x] (whether
       waiting for room or still queued), [f] does not run. Once [f x] has
@@ -769,19 +813,25 @@ module Workers : sig
 
   val try_detach : t -> ('a -> 'b) -> 'a -> [`Ok of 'b Lwt.t | `Full | `Stopped]
   (** Like {!detach}, but does not wait when the queue is full. Returns [`Full]
-      at once, to shed load, and [`Stopped] if the workers are stopped or all
-      dead. Otherwise, the job is queued, and [`Ok p] holds its result. *)
+      at once, to shed load, and [`Stopped] if the workers are stopped (see
+      {!is_stopped}). Otherwise, the job is queued, and [`Ok p] holds its
+      result. *)
 
   val queue_length : t -> int
   (** How many jobs are waiting in the queue. A snapshot. *)
 
   val is_stopped : t -> bool
-  (** Whether the queue is closed (stopped or all dead). A snapshot. *)
+  (** Whether the queue is closed: by {!stop}, because all the worker domains
+      died, or because [run] refused a task (see {!create}). A snapshot. *)
 
   val stop : t -> unit Lwt.t
   (** Closes the queue, waits for the jobs in it to run, and joins the worker
       domains. Jobs already in the queue run; callers waiting for room and
-      later calls are rejected with {!Stopped}.
+      later calls are rejected with {!Stopped}. With [run] given to {!create},
+      there is no domain to join: [stop] waits until all the jobs given to
+      the pool have finished and all the calls of [run] have returned, and
+      does not stop the pool. It then rejects with the first exception that
+      a job raised again or that [run] raised, if any.
 
       If a worker died of an exception that {!Lwt.Exception_filter} does not
       handle, the promise is rejected with that exception once the domains
@@ -795,11 +845,12 @@ module Workers : sig
   val with_workers :
      ?capacity:int
     -> ?domains:int
+    -> ?run:((unit -> unit) -> unit)
     -> (t -> 'a Lwt.t)
     -> 'a Lwt.t
-  (** [with_workers ?capacity ?domains f] creates workers, passes them to [f],
-      and stops and joins them once [f] finishes, whether [f] succeeds, fails
-      or is canceled.
+  (** [with_workers ?capacity ?domains ?run f] creates workers, passes them to
+      [f], and stops and joins them once [f] finishes, whether [f] succeeds,
+      fails or is canceled.
 
       @raise Invalid_argument as {!create} does.
       @raise Failure if a domain cannot be spawned. *)

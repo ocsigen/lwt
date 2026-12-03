@@ -460,6 +460,19 @@
   (<> %{os_type} "Win32"))
  (libraries lwt.unix lwt_multicore))
 
+; Workers given a runner: inline, a thread per task, a pool of domains, a
+; manual one, and one that refuses tasks.
+
+(test
+ (name workers_runner)
+ (package lwt_multicore)
+ (modules workers_runner)
+ (build_if
+  (>= %{ocaml_version} "5.0"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries threads.posix lwt.unix lwt_multicore))
+
 ; A batch of notifications cut short by an exception.
 
 (test

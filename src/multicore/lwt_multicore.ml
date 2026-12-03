@@ -457,6 +457,26 @@ let queue_take_all q =
 
 let queue_assemble (front, back) = front @ List.rev back
 
+(* Removes [x], found by physical equality, if it is in the queue. Linear. *)
+let queue_remove q x =
+  let rec remove acc = function
+    | [] -> None
+    | y :: rest ->
+        if y == x
+        then Some (List.rev_append acc rest)
+        else remove (y :: acc) rest
+  in
+  match remove [] q.front with
+  | Some front ->
+      q.front <- front;
+      true
+  | None -> (
+    match remove [] q.back with
+    | Some back ->
+        q.back <- back;
+        true
+    | None -> false)
+
 (* A queue of waiters with lazy cancellation: a canceled waiter is only
    marked, so that withdrawing is O(1), and it is skipped when the queue is
    emptied or served. Marked waiters are compacted away once they outnumber the
@@ -1521,9 +1541,21 @@ module Workers = struct
     ; room : unit waiters
     ; mutable size : int
     ; mutable reserved : int
-    ; mutable closed : bool }
+    ; mutable closed : bool
+    ; runner : ((unit -> unit) -> unit) option
+      (* The [run] given to [create]. Each job pushed is then taken by a task
+         given to it, not by a worker domain. The fields below serve only this
+         case. *)
+    ; mutable calls : int  (* Calls of the runner not returned yet. *)
+    ; mutable running : int  (* Jobs taken by a task, not yet finished. *)
+    ; mutable failure : exn option
+      (* The first exception that [stop] rejects with. *)
+    ; idle : unit Ivar.t
+      (* Resolved once the queue is closed, with no job queued or running, and
+         no call of the runner pending. *)
+    }
 
-  let q_create ~capacity =
+  let q_create ~capacity ~runner =
     { guard = Stdlib.Mutex.create ()
     ; not_empty = Stdlib.Condition.create ()
     ; capacity
@@ -1531,7 +1563,40 @@ module Workers = struct
     ; room = waiters_create ()
     ; size = 0
     ; reserved = 0
-    ; closed = false }
+    ; closed = false
+    ; runner
+    ; calls = 0
+    ; running = 0
+    ; failure = None
+    ; idle = Ivar.create () }
+
+  let q_is_idle_locked q =
+    q.closed && q.size = 0 && q.running = 0 && q.calls = 0
+
+  let q_record_failure_locked q exn =
+    if Option.is_none q.failure then q.failure <- Some exn
+
+  (* Called outside the lock, with the result of [q_is_idle_locked]. *)
+  let q_settle_idle q idle = if idle then ignore (Ivar.try_resolve q.idle ())
+
+  (* Closes the queue, and takes the callers waiting for room, to be rejected
+     outside the lock. *)
+  let q_close_locked q =
+    if q.closed
+    then [], []
+    else begin
+      q.closed <- true;
+      Stdlib.Condition.broadcast q.not_empty;
+      waiters_take_all q.room
+    end
+
+  (* With a runner, counts the call of the runner that [q_submit] makes for
+     the job, once the lock is released. *)
+  let q_enqueue_locked q job =
+    queue_push q.items job;
+    q.size <- q.size + 1;
+    if Option.is_some q.runner then q.calls <- q.calls + 1;
+    Stdlib.Condition.signal q.not_empty
 
   let q_reserve_locked q =
     if q.size + q.reserved >= q.capacity
@@ -1554,6 +1619,120 @@ module Workers = struct
     Stdlib.Mutex.unlock q.guard;
     q_wake_reserved q next
 
+  let q_wake_closed_room room =
+    iter_all
+      (fun w ->
+         wake_with w
+           ~resolve:(fun r -> Lwt.wakeup_later_exn r Channel.Closed)
+           ~on_dead:no_give_back)
+      (waiters_assemble room)
+
+  (* With a runner. Takes a job without waiting: the task that takes it was
+     given to the runner when the job was pushed. *)
+  let q_take_now q =
+    Stdlib.Mutex.lock q.guard;
+    match queue_pop q.items with
+    | Some job ->
+        q.size <- q.size - 1;
+        q.running <- q.running + 1;
+        let next = q_reserve_locked q in
+        Stdlib.Mutex.unlock q.guard;
+        Some (job, next)
+    | None -> Stdlib.Mutex.unlock q.guard; None
+
+  let q_finish q failures =
+    Stdlib.Mutex.lock q.guard;
+    q.running <- q.running - 1;
+    List.iter (q_record_failure_locked q) failures;
+    let idle = q_is_idle_locked q in
+    Stdlib.Mutex.unlock q.guard;
+    q_settle_idle q idle
+
+  (* The task given to the runner: runs one queued job. As many tasks are
+     given as jobs are pushed, so each job is taken by one of them, though not
+     necessarily by the one given when it was pushed. An exception that
+     [Lwt.Exception_filter] lets through is recorded for [stop] and raised
+     again for the runner to handle; [raised] keeps it, so that [q_submit]
+     knows it if the runner raises it in turn. The job runs even if waking the
+     next caller waiting for room fails (its loop could not be notified):
+     once taken, it would otherwise never be answered. *)
+  let q_task q started raised () =
+    Atomic.set started true;
+    match q_take_now q with
+    | None -> ()
+    | Some (job, next) -> (
+        let woken =
+          match q_wake_reserved q next with
+          | () -> None
+          | exception exn -> Some (exn, Printexc.get_raw_backtrace ())
+        in
+        let ran =
+          match job.run () with
+          | () -> None
+          | exception exn -> Some (exn, Printexc.get_raw_backtrace ())
+        in
+        q_finish q (List.filter_map (Option.map fst) [woken; ran]);
+        match if Option.is_some ran then ran else woken with
+        | None -> ()
+        | Some (exn, bt) ->
+            Atomic.set raised (Some exn);
+            Printexc.raise_with_backtrace exn bt)
+
+  (* A call of the runner returned. If the runner refused the task for [job]
+     (it was shut down, for example), one queued job will never be taken:
+     [job] if it is still queued, or else the oldest one ([job] was taken by
+     the task of an earlier job). It is rejected with [Stopped], and the queue
+     is closed, as when the last worker domain dies. Removing [job] is linear
+     in the length of the queue, at most [capacity], on a rare path. *)
+  let q_returned q job outcome =
+    Stdlib.Mutex.lock q.guard;
+    q.calls <- q.calls - 1;
+    let orphan, room =
+      match outcome with
+      | `Returned -> None, ([], [])
+      | `Raised exn ->
+          q_record_failure_locked q exn;
+          None, ([], [])
+      | `Refused exn ->
+          q_record_failure_locked q exn;
+          let orphan =
+            if queue_remove q.items job then Some job else queue_pop q.items
+          in
+          if Option.is_some orphan then q.size <- q.size - 1;
+          orphan, q_close_locked q
+    in
+    let idle = q_is_idle_locked q in
+    Stdlib.Mutex.unlock q.guard;
+    iter_all
+      (fun f -> f ())
+      [ (fun () -> q_wake_closed_room room)
+      ; (fun () -> Option.iter (fun job -> job.fail Stopped) orphan)
+      ; (fun () -> q_settle_idle q idle) ]
+
+  (* Called outside the lock once [job] is pushed with [q_enqueue_locked]: the
+     runner may run the task at once, on this thread. If the runner raises
+     before the task starts, it refused it. If it raises after, the exception
+     is recorded for [stop], unless it is the one the task raised, which is
+     recorded already, and has rejected its call: an inline runner should not
+     make the caller fail as well. *)
+  let q_submit q job =
+    match q.runner with
+    | None -> ()
+    | Some run ->
+        let started = Atomic.make false and raised = Atomic.make None in
+        let outcome =
+          match run (q_task q started raised) with
+          | () -> `Returned
+          | exception exn ->
+              if not (Atomic.get started)
+              then `Refused exn
+              else
+                match Atomic.get raised with
+                | Some e when e == exn -> `Returned
+                | _ -> `Raised exn
+        in
+        q_returned q job outcome
+
   let q_push_reserved q job =
     Stdlib.Mutex.lock q.guard;
     q.reserved <- q.reserved - 1;
@@ -1563,10 +1742,9 @@ module Workers = struct
       Lwt.fail Channel.Closed
     end
     else begin
-      queue_push q.items job;
-      q.size <- q.size + 1;
-      Stdlib.Condition.signal q.not_empty;
+      q_enqueue_locked q job;
       Stdlib.Mutex.unlock q.guard;
+      q_submit q job;
       Lwt.return_unit
     end
 
@@ -1580,10 +1758,9 @@ module Workers = struct
       end
       else if q.size + q.reserved < q.capacity
       then begin
-        queue_push q.items job;
-        q.size <- q.size + 1;
-        Stdlib.Condition.signal q.not_empty;
+        q_enqueue_locked q job;
         Stdlib.Mutex.unlock q.guard;
+        q_submit q job;
         Lwt.return_unit
       end
       else
@@ -1611,10 +1788,9 @@ module Workers = struct
     end
     else if q.size + q.reserved < q.capacity
     then begin
-      queue_push q.items job;
-      q.size <- q.size + 1;
-      Stdlib.Condition.signal q.not_empty;
+      q_enqueue_locked q job;
       Stdlib.Mutex.unlock q.guard;
+      q_submit q job;
       `Ok
     end
     else begin
@@ -1646,42 +1822,21 @@ module Workers = struct
     in
     wait ()
 
-  let q_wake_closed_room room =
-    iter_all
-      (fun w ->
-         wake_with w
-           ~resolve:(fun r -> Lwt.wakeup_later_exn r Channel.Closed)
-           ~on_dead:no_give_back)
-      (waiters_assemble room)
-
   let q_close q =
     Stdlib.Mutex.lock q.guard;
-    let room =
-      if q.closed
-      then [], []
-      else begin
-        q.closed <- true;
-        Stdlib.Condition.broadcast q.not_empty;
-        waiters_take_all q.room
-      end
-    in
+    let room = q_close_locked q in
+    let idle = q_is_idle_locked q in
     Stdlib.Mutex.unlock q.guard;
-    q_wake_closed_room room
+    iter_all
+      (fun f -> f ())
+      [(fun () -> q_wake_closed_room room); (fun () -> q_settle_idle q idle)]
 
   (* The last worker died: the jobs still queued did not run. *)
   let q_kill q =
     Stdlib.Mutex.lock q.guard;
     let items = queue_take_all q.items in
     q.size <- 0;
-    let room =
-      if q.closed
-      then [], []
-      else begin
-        q.closed <- true;
-        Stdlib.Condition.broadcast q.not_empty;
-        waiters_take_all q.room
-      end
-    in
+    let room = q_close_locked q in
     Stdlib.Mutex.unlock q.guard;
     iter_all
       (fun f -> f ())
@@ -1720,15 +1875,8 @@ module Workers = struct
         if Atomic.fetch_and_add alive (-1) = 1 then q_kill jobs;
         Ivar.reject done_ exn
 
-  let create ?(capacity = 64) ?domains () =
-    if capacity < 1 then invalid_arg "Lwt_multicore.Workers.create";
-    let count =
-      match domains with
-      | Some n when n > 0 -> n
-      | Some _ -> invalid_arg "Lwt_multicore.Workers.create"
-      | None -> max 1 (Domain.recommended_domain_count () - 1)
-    in
-    let jobs = q_create ~capacity in
+  let spawn_workers ~capacity count =
+    let jobs = q_create ~capacity ~runner:None in
     let alive = Atomic.make count in
     let spawned = ref [] in
     (try
@@ -1745,6 +1893,16 @@ module Workers = struct
        List.iter (fun (d, _) -> Domain.join d) !spawned;
        Printexc.raise_with_backtrace exn bt);
     {jobs; workers = Array.of_list (List.rev !spawned)}
+
+  let create ?(capacity = 64) ?domains ?run () =
+    if capacity < 1 then invalid_arg "Lwt_multicore.Workers.create";
+    match run, domains with
+    | Some _, Some _ -> invalid_arg "Lwt_multicore.Workers.create"
+    | Some _, None -> {jobs = q_create ~capacity ~runner:run; workers = [||]}
+    | None, Some n when n > 0 -> spawn_workers ~capacity n
+    | None, Some _ -> invalid_arg "Lwt_multicore.Workers.create"
+    | None, None ->
+        spawn_workers ~capacity (max 1 (Domain.recommended_domain_count () - 1))
 
   let queue_length t =
     Stdlib.Mutex.lock t.jobs.guard;
@@ -1804,11 +1962,21 @@ module Workers = struct
 
   let stop t =
     q_close t.jobs;
-    Lwt.join
-      (Array.to_list
-         (Array.map (fun (d, done_) -> await_and_join done_ d) t.workers))
+    match t.jobs.runner with
+    | None ->
+        Lwt.join
+          (Array.to_list
+             (Array.map (fun (d, done_) -> await_and_join done_ d) t.workers))
+    | Some _ ->
+        Lwt.bind (Ivar.await t.jobs.idle) (fun () ->
+          Stdlib.Mutex.lock t.jobs.guard;
+          let failure = t.jobs.failure in
+          Stdlib.Mutex.unlock t.jobs.guard;
+          match failure with
+          | None -> Lwt.return_unit
+          | Some exn -> Lwt.fail exn)
 
-  let with_workers ?capacity ?domains f =
-    let w = create ?capacity ?domains () in
+  let with_workers ?capacity ?domains ?run f =
+    let w = create ?capacity ?domains ?run () in
     Lwt.finalize (fun () -> f w) (fun () -> Lwt.no_cancel (stop w))
 end
