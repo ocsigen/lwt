@@ -36,12 +36,11 @@
 
 ====== Breaking changes ======
 
-  * Lwt_unix.on_signal and Lwt_unix.on_signal_full: a handler that raises no
-    longer keeps the other handlers of the signal from running. Its exception
-    goes to Lwt.async_exception_hook, instead of out of Lwt_main.run. By
-    default, the hook prints the exception and exits the program. A program
-    that caught the exception around Lwt_main.run must now catch it in the
-    handler, or set the hook. (Vincent Balat)
+  * Lwt_unix.on_signal and Lwt_unix.on_signal_full: when a handler raises, the
+    exception is passed to Lwt.async_exception_hook. Previously the exception
+    would come out of Lwt_main.run.
+    If you relied on signal handler exceptions for control-flow, you need to
+    set the exception hook to suit your needs. (Vincent Balat)
 
 ====== Fixes ======
 
