@@ -49,8 +49,8 @@ let check_owner = Lwt.Private.check_owner
 
 type 'a t =
   { mutable mvar_contents : 'a option (* Current contents *)
-  ; writers : ('a * unit Lwt.u) Lwt_sequence.t
-    (* Threads waiting to put a value *)
+  ; writers : ('a * unit Lwt.t * unit Lwt.u) Lwt_sequence.t
+    (* Threads waiting to put a value, with the promise [put] returned *)
   ; readers : 'a Lwt.u Lwt_sequence.t (* Threads waiting for a value *)
   ; owner : Lwt_dls.token (* The domain that created the mvar *) }
 
@@ -77,15 +77,23 @@ let put mvar v =
       Lwt.return_unit
   | Some _ ->
       let res, w = Lwt.task () in
-      let node = Lwt_sequence.add_r (v, w) mvar.writers in
+      let node = Lwt_sequence.add_r (v, res, w) mvar.writers in
       Lwt.on_cancel res (fun _ -> Lwt_sequence.remove node);
       res
 
-let next_writer mvar =
+(* A writer whose [put] was canceled may still be in the queue: a callback
+   run by the same [Lwt.cancel] before the one that removes it, for example
+   one that takes the value of the mvar, finds it there. Its value must not
+   enter the mvar, so it is skipped. *)
+let rec next_writer mvar =
   match Lwt_sequence.take_opt_l mvar.writers with
-  | Some (v', w) ->
-      mvar.mvar_contents <- Some v';
-      Lwt.wakeup_later w ()
+  | Some (v', res, w) ->
+      if Lwt.is_sleeping res
+      then begin
+        mvar.mvar_contents <- Some v';
+        Lwt.wakeup_later w ()
+      end
+      else next_writer mvar
   | None -> mvar.mvar_contents <- None
 
 let take_available_unchecked mvar =
