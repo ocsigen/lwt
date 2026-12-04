@@ -66,6 +66,20 @@
   (lwt (>= 6))))
 
 (package
+ (name lwt_multicore)
+ (version 6.1.3)
+ (synopsis "Communication primitives between Lwt loops on several domains")
+ ; A separate package, so that the `lwt` package does not depend on Saturn,
+ ; and still supports OCaml 4.14 and js_of_ocaml.
+ ; OCaml 5 only, since it uses domains.
+ ; Uses internal Lwt hooks, so its version stays locked to `lwt`.
+ (depends
+  (ocaml (>= 5.0))
+  base-unix
+  (lwt (= :version))
+  (saturn (>= 1.0))))
+
+(package
  (name lwt_runtime_events)
  (version 6.0.0)
  (synopsis "Emit runtime events to trace the execution of Lwt programs")

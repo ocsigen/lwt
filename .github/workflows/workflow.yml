@@ -96,6 +96,9 @@ jobs:
       - run: opam install ./lwt_runtime_events.opam --deps-only --with-test
         if: ${{ fromJSON(steps.configpackages.outputs.runtime_events) }}
 
+      - run: opam install ./lwt.opam ./lwt_multicore.opam --deps-only --with-test
+        if: ${{ fromJSON(steps.configpackages.outputs.multicore) }}
+
       - run: opam exec -- dune build --only-packages lwt,lwt_react,lwt_retry
 
       - run: opam exec -- dune build --only-packages lwt,lwt_ppx__ppx_let_tests
@@ -107,6 +110,9 @@ jobs:
       - run: opam exec -- dune build --only-packages lwt,lwt_runtime_events
         if: ${{ fromJSON(steps.configpackages.outputs.runtime_events) }}
 
+      - run: opam exec -- dune build --only-packages lwt,lwt_multicore
+        if: ${{ fromJSON(steps.configpackages.outputs.multicore) }}
+
       - run: opam exec -- dune runtest --only-packages lwt,lwt_react,lwt_retry,lwt_ppx
 
       - run: opam exec -- dune runtest --only-packages lwt,lwt_ppx__ppx_let_tests
@@ -117,3 +123,6 @@ jobs:
 
       - run: opam exec -- dune runtest --only-packages lwt,lwt_runtime_events
         if: ${{ fromJSON(steps.configpackages.outputs.runtime_events) }}
+
+      - run: opam exec -- dune runtest --only-packages lwt,lwt_multicore
+        if: ${{ fromJSON(steps.configpackages.outputs.multicore) }}
