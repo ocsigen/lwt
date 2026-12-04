@@ -34,6 +34,14 @@
     a library's module-level mutex or pool, which would otherwise belong to the
     main domain.
 
+====== Breaking changes ======
+
+  * Lwt_unix.on_signal and Lwt_unix.on_signal_full: when a handler raises, the
+    exception is passed to Lwt.async_exception_hook. Previously the exception
+    would come out of Lwt_main.run.
+    If you relied on signal handler exceptions for control-flow, you need to
+    set the exception hook to suit your needs. (Vincent Balat)
+
 ====== Fixes ======
 
   * Configuration on Cygwin now sets the correct flags for linking. (Kate
@@ -74,6 +82,16 @@
   * Lwt_react.E.keep and Lwt_react.S.keep kept nothing with js_of_ocaml and
     wasm_of_ocaml: the kept events and signals stopped after a garbage
     collection. (Vincent Balat, #1168, ocsigen/js_of_ocaml#2583)
+
+  * Lwt_unix: when a notification handler raises (including a runtime
+    exception) or calls exit, the other notifications received at the same
+    time are no longer lost or overtaken by later ones. They are handled the
+    next time the loop runs, including in Lwt_main exit hooks.
+    (Vincent Balat, Jérôme Vouillon)
+
+  * Lwt_unix.on_signal_full: each handler of a signal gets its own id.
+    Previously they all got the id of the first one, so a handler that
+    disabled itself disabled the first one instead. (Vincent Balat)
 
 ===== 6.1.3 =====
 

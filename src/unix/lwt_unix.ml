@@ -2259,9 +2259,53 @@ external init_notification :
 external send_notification : int -> unit = "lwt_unix_send_notification_stub"
 external recv_notifications : unit -> int array = "lwt_unix_recv_notifications"
 
+type pending_batch = {ids : int array; mutable next : int}
+
+(* Notifications already drained from the C buffer by [recv_notifications] that
+   have not been handled yet. Kept in FIFO order so that if a handler raises
+   (including a runtime exception) or calls [exit] (which runs [Lwt_main] exit
+   hooks in the loop), the notifications behind it are not lost and stay ahead
+   of notifications sent afterwards. Every batch in the queue has
+   [next < Array.length ids]. *)
+let pending_batches : pending_batch Queue.t = Queue.create ()
+
+(* Sentinel notification used only to make the notification descriptor readable
+   again when [pending_batches] still has unhandled notifications. *)
+let wakeup_notification = make_notification ignore
+
+let wake_pending_notifications () =
+  if is_notification_owner () && not (Queue.is_empty pending_batches)
+  then send_notification wakeup_notification
+
+let rec drain_pending_batches () =
+  match Queue.peek_opt pending_batches with
+  | None -> ()
+  | Some batch ->
+      let id = batch.ids.(batch.next) in
+      batch.next <- batch.next + 1;
+      if batch.next >= Array.length batch.ids
+      then ignore (Queue.take pending_batches);
+      call_notification id;
+      drain_pending_batches ()
+
 let handle_notifications _ =
-  (* Process available notifications. *)
-  Array.iter call_notification (recv_notifications ())
+  (* Process available notifications. [recv_notifications] empties the buffer,
+     so the batch is queued before handlers run. If a handler raises, the
+     notification descriptor is woken up so the remaining notifications run the
+     next time the loop runs. This holds for every exception, including one
+     that the filter lets through: the loop may run again after it, if only for
+     the exit hooks. [send_notification] runs before
+     [Printexc.get_raw_backtrace] so an allocation failure on [Out_of_memory]
+     cannot prevent waking the loop. *)
+  let ids = recv_notifications () in
+  if Array.exists (fun id -> id <> wakeup_notification) ids
+  then Queue.add {ids; next = 0} pending_batches;
+  try drain_pending_batches ()
+  with exn ->
+    if not (Queue.is_empty pending_batches)
+    then send_notification wakeup_notification;
+    let bt = Printexc.get_raw_backtrace () in
+    Printexc.raise_with_backtrace exn bt
 
 let event_notifications =
   ref (Lwt_engine.on_readable (init_notification ()) handle_notifications)
@@ -2289,9 +2333,7 @@ module Signal_map = Map.Make (struct
     let compare a b = a - b
   end)
 
-type signal_handler =
-  {sh_num : int; sh_node : (signal_handler_id -> int -> unit) Lwt_sequence.node}
-
+type signal_handler = {sh_num : int; sh_node : (int -> unit) Lwt_sequence.node}
 and signal_handler_id = signal_handler option ref
 
 let signals = ref Signal_map.empty
@@ -2311,7 +2353,14 @@ let on_signal_full signum handler =
       let actions = Lwt_sequence.create () in
       let notification =
         make_notification (fun () ->
-          Lwt_sequence.iter_l (fun f -> f id signum) actions)
+          (* A handler that raises must not keep the next ones from running.
+             Its exception goes to the hook, as for [Lwt.on_success]. *)
+          Lwt_sequence.iter_l
+            (fun f ->
+               try f signum
+               with exn when Lwt.Exception_filter.run exn ->
+                 !Lwt.async_exception_hook exn)
+            actions)
       in
       (try set_signal signum notification
        with exn when Lwt.Exception_filter.run exn ->
@@ -2320,7 +2369,8 @@ let on_signal_full signum handler =
       signals := Signal_map.add signum (notification, actions) !signals;
       notification, actions
   in
-  let node = Lwt_sequence.add_r handler actions in
+  (* Each handler gets its own id, so that it can disable itself. *)
+  let node = Lwt_sequence.add_r (fun signum -> handler id signum) actions in
   id := Some {sh_num = signum; sh_node = node};
   id
 
@@ -2366,6 +2416,8 @@ let fork () =
       Lwt_engine.fork ();
       (* Reset threading. *)
       reset_after_fork ();
+      (* Drop any notifications left from the parent's current batch. *)
+      Queue.clear pending_batches;
       (* Stop the old event for notifications. *)
       Lwt_engine.stop_event !event_notifications;
       (* Reinitialise the notification system. *)

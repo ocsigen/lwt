@@ -838,7 +838,11 @@ type signal_handler_id
 val on_signal : int -> (int -> unit) -> signal_handler_id
 (** [on_signal signum f] calls [f] each time the signal with numnber
     [signum] is received by the process. It returns a signal handler
-    identifier that can be used to stop monitoring [signum]. *)
+    identifier that can be used to stop monitoring [signum].
+
+    If [f] raises an exception, it is passed to
+    [!]{!Lwt.async_exception_hook}, and the other handlers of the signal still
+    run. By default, this will terminate the process. *)
 
 val on_signal_full :
    int
@@ -1596,3 +1600,12 @@ val check_notification_owner : unit -> unit
     called on the domain that initialized this module.
 
     {!Lwt_preemptive} uses it. *)
+
+val wake_pending_notifications : unit -> unit
+[@@alert trespassing "Internal to the Lwt packages, keep away."]
+(** [wake_pending_notifications ()] wakes the notification descriptor if the
+    current domain owns it and notifications drained from the buffer have not
+    all been handled yet.
+
+    For internal use: {!Lwt_main} calls it before running exit hooks, in case
+    [Stdlib.exit] was called from a notification handler. *)
