@@ -526,7 +526,8 @@ module Main_internal_types = struct
          [Cancel_callback_list_remove_sequence_node node], which is the same as
          [Cancel_callback_list_callback (_, (fun _ ->
            Lwt_sequence.remove node))].
-         This was probably done to avoid a closure allocation.
+         This was probably done to avoid a closure allocation. It is also useful
+         for resource management during cancelling (see #1169).
 
      - The [cleanups_deferred] field is explained in module
        [Pending_callbacks]. *)
