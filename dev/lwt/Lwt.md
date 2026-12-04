@@ -618,7 +618,7 @@ val async_exception_hook : (exn -> unit) Stdlib.ref
 ```
 Reference to a function, to be called on an "unhandled" exception.
 
-This reference is used by [`Lwt.async`](./#val-async), [`Lwt.on_cancel`](./#val-on_cancel), [`Lwt.on_success`](./#val-on_success), [`Lwt.on_failure`](./#val-on_failure), [`Lwt.on_termination`](./#val-on_termination), [`Lwt.on_any`](./#val-on_any), `Lwt_react.of_stream`, and the deprecated [`Lwt.ignore_result`](./#val-ignore_result).
+This reference is used by [`Lwt.async`](./#val-async), [`Lwt.on_cancel`](./#val-on_cancel), [`Lwt.on_success`](./#val-on_success), [`Lwt.on_failure`](./#val-on_failure), [`Lwt.on_termination`](./#val-on_termination), [`Lwt.on_any`](./#val-on_any), [`Lwt_unix.on_signal`](./Lwt_unix.md#val-on_signal), [`Lwt_unix.on_signal_full`](./Lwt_unix.md#val-on_signal_full), `Lwt_react.of_stream`, and the deprecated [`Lwt.ignore_result`](./#val-ignore_result).
 
 The initial, default implementation prints the exception, then terminates the process with non-zero exit status, as if the exception had reached the top level of the program:
 
