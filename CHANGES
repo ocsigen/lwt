@@ -50,12 +50,8 @@
     containing a NUL byte, which the fix for #1124 missed.
     (Cuihtlauac Alvarado, #1154, #1155)
 
-  * Lwt.cancel takes canceled waiters out of their queue before it runs any
-    callback. Before, a timeout that canceled two Lwt_mutex.with_lock jobs, one
-    holding the mutex and one waiting for it, could leave the mutex locked
-    forever. In the same way, Lwt_pool.use could lose a member,
-    Lwt_condition.signal could wake a canceled waiter, and Lwt_mvar.put could
-    give its value to a canceled reader. (Vincent Balat, #1169)
+  * Lwt.cancel: when cancelling propagates to multiple promises, it respects
+    resource (locks, pools, conditions, mvar) management. (Vincent Balat, #1169)
 
 ===== 6.1.3 =====
 
