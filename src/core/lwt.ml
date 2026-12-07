@@ -573,7 +573,7 @@ include Public_types
 module Basic_helpers : sig
   val identical : ('a, _, _) promise -> ('a, _, _) promise -> bool
   val underlying : ('a, 'u, 'c) promise -> ('a, underlying, 'c) promise
-  val read_underlying : ('a, 'u, 'c) promise -> ('a, underlying, 'c) promise
+  val read_underlying_state : ('a, 'u, 'c) promise -> ('a, underlying, 'c) state
 
   type ('a, 'u, 'c) state_changed =
     | State_may_have_changed of ('a, 'u, 'c) promise
@@ -623,18 +623,22 @@ end = struct
         if not (identical p'' p') then p.state <- Proxy p'';
         p''
 
-  (* [read_underlying p] is [underlying p], without shortening the chain of
-     proxies. It is for the functions that may read a promise of another
-     domain, such as [Lwt.state]: they must not write to it. *)
-  let rec read_underlying : type u c.
-    ('a, u, c) promise -> ('a, underlying, c) promise
+  (* [read_underlying_state p] returns the state of [p]'s underlying promise,
+     without shortening the chain of proxies and reading [p.state] only once at
+     each step. It is for functions that may read a promise of another domain,
+     such as [Lwt.state] and [Private.promise_owner_domain]: they must not
+     write to [p], and must not re-read [p.state] after checking that it is not
+     a [Proxy] (another domain could turn [p] into a [Proxy] in between, which
+     would break the [underlying] GADT invariant). *)
+  let rec read_underlying_state : type u c.
+    ('a, u, c) promise -> ('a, underlying, c) state
     =
    fun p ->
     match p.state with
-    | Fulfilled _ -> (p : (_, underlying, _) promise)
-    | Rejected _ -> p
-    | Pending _ -> p
-    | Proxy p' -> read_underlying p'
+    | Fulfilled _ as s -> s
+    | Rejected _ as s -> s
+    | Pending _ as s -> s
+    | Proxy p' -> read_underlying_state p'
 
   type ('a, 'u, 'c) state_changed =
     | State_may_have_changed of ('a, 'u, 'c) promise
@@ -1307,25 +1311,43 @@ end = struct
     let storage_snapshot = sched.current_storage in
     storage_snapshot
 
-  let leave_resolution_loop sched (storage_snapshot : Lwt_storage.t) : unit =
-    if sched.current_callback_nesting_depth = 1
-    then begin
-      while not (Queue.is_empty sched.deferred_callbacks) do
-        let (Deferred (callbacks, result)) =
-          Queue.pop sched.deferred_callbacks
-        in
-        run_callbacks sched callbacks result
-      done
-    end;
+  let exit_resolution_loop sched (storage_snapshot : Lwt_storage.t) : unit =
     sched.current_callback_nesting_depth <-
       sched.current_callback_nesting_depth - 1;
     sched.current_storage <- storage_snapshot
 
+  let run_deferred_callbacks sched =
+    while not (Queue.is_empty sched.deferred_callbacks) do
+      let (Deferred (callbacks, result)) = Queue.pop sched.deferred_callbacks in
+      run_callbacks sched callbacks result
+    done
+
+  (* An exception that the filter lets through, such as [Stack_overflow], must
+     not leave the depth raised. Otherwise, after [Lwt_main.run] is called
+     again, the callbacks deferred later would never run. *)
+  let leave_resolution_loop sched (storage_snapshot : Lwt_storage.t) : unit =
+    match
+      if sched.current_callback_nesting_depth = 1
+      then run_deferred_callbacks sched
+    with
+    | () -> exit_resolution_loop sched storage_snapshot
+    | exception exn ->
+        let bt = Printexc.get_raw_backtrace () in
+        exit_resolution_loop sched storage_snapshot;
+        Printexc.raise_with_backtrace exn bt
+
   let run_in_resolution_loop sched f =
     let storage_snapshot = enter_resolution_loop sched in
-    let result = f () in
-    leave_resolution_loop sched storage_snapshot;
-    result
+    match f () with
+    | result ->
+        leave_resolution_loop sched storage_snapshot;
+        result
+    | exception exn ->
+        (* The deferred callbacks are left for the next time the loop is
+           left. *)
+        let bt = Printexc.get_raw_backtrace () in
+        exit_resolution_loop sched storage_snapshot;
+        Printexc.raise_with_backtrace exn bt
 
   (* This is basically a hack to fix https://github.com/ocsigen/lwt/issues/48.
      If currently resolving promises, it immediately exits all recursive
@@ -3004,7 +3026,7 @@ end = struct
 
   let state p =
     let (Internal p) = to_internal_promise p in
-    match (read_underlying p).state with
+    match read_underlying_state p with
     | Fulfilled v -> Return v
     | Rejected exn -> Fail exn
     | Pending _ -> Sleep
@@ -3013,14 +3035,14 @@ end = struct
 
   let is_sleeping p =
     let (Internal p) = to_internal_promise p in
-    match (read_underlying p).state with
+    match read_underlying_state p with
     | Fulfilled _ -> false
     | Rejected _ -> false
     | Pending _ -> true
 
   let poll p =
     let (Internal p) = to_internal_promise p in
-    match (read_underlying p).state with
+    match read_underlying_state p with
     | Rejected e -> reraise e
     | Fulfilled v -> Some v
     | Pending _ -> None
@@ -3155,4 +3177,17 @@ module Private = struct
   let[@inline] check_owner (owner : Lwt_dls.token) =
     if (owner :> int) <> (Lwt_dls.self_token () :> int)
     then raise Domain_crossing
+
+  (* [promise_owner_domain p] is the identifier of the domain that owns [p], or
+     [None] if [p] is already resolved: a resolved promise has no owner. Used by
+     [Lwt_multicore.adopt], which asks the owner to attach the callback, since
+     [Domain_crossing] forbids attaching it from another domain. Not checked,
+     like [state], so it can be called from any domain, and it does not write
+     to the promise either. *)
+  let promise_owner_domain p =
+    let (Internal p) = to_internal_promise p in
+    match read_underlying_state p with
+    | Pending callbacks -> Some (callbacks.owner.dom :> int)
+    | Fulfilled _ -> None
+    | Rejected _ -> None
 end

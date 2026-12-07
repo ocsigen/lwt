@@ -920,8 +920,8 @@ v}
     A program that runs Lwt on several domains should therefore set a hook
     that hands the exception to the main domain, and let the main domain exit.
     For example, the hook can store the exception in an [Atomic.t], and call
-    [Lwt_unix.send_notification]. The handler of a notification runs on the
-    domain that initialized [Lwt_unix], usually the main one. *)
+    [Lwt_unix.send_notification] on a notification created by the main domain.
+    The handler of that notification runs on the main domain. *)
 
 (** {2:2_Concurrency Concurrency} *)
 
@@ -2038,8 +2038,9 @@ module Exception_filter : sig
       already exhausted, and stopping is usually safer.
 
       Note that with this filter the runtime exceptions leave the Lwt internal
-      state inconsistent. For this reason, you will not be able to call
-      [Lwt_main.run] again after such an exception has escaped [Lwt_main.run]. *)
+      state inconsistent: the callbacks they interrupted never finish.
+      [Lwt_main.run] can still be called again after such an exception has
+      escaped it. *)
 
   val set : t -> unit
   (** [set] sets the given exception filter globally. You should call this
@@ -2112,5 +2113,6 @@ module Private : sig
   [@@@alert "-trespassing"]
 
   val check_owner : Lwt_dls.token -> unit
+  val promise_owner_domain : 'a t -> int option
 end
 [@@alert trespassing "for internal use only, keep away"]

@@ -34,10 +34,11 @@ let hooks : hooks Lwt_dls.t =
   Lwt_dls.new_key (fun () ->
     if not (Lwt_dls.is_main_domain ())
     then begin
-      (* Build the engine first: it registers its own destruction with
-         [Domain.at_exit], whose callbacks run last-registered first, so the
-         exit hooks registered below run while the engine still exists. *)
+      (* The engine, then the channel, then the drain: domain exit callbacks
+         run last-registered first, so the drain runs while both still exist,
+         and the channel goes before the engine that watches it. *)
       ignore (Lwt_engine.get () : Lwt_engine.t);
+      (Lwt_unix.ensure_channel [@alert "-trespassing"]) ();
       Lwt_dls.at_domain_exit (fun () -> !drain_exit_hooks ())
     end;
     { enter_iter = Lwt_sequence.create ()
@@ -48,10 +49,17 @@ let hooks : hooks Lwt_dls.t =
    can run at once. The mutex guards against two system threads of this
    domain. *)
 type running =
-  {mutable state : [`No | `From_somewhere | `From of string]; mutex : Mutex.t}
+  { mutable state : [`No | `From_somewhere | `From of string]
+  ; mutex : Mutex.t
+  ; loop_thread : int Atomic.t
+    (* The id of the system thread inside [run], or -1 when no loop runs on this
+       domain. Read without the mutex by other threads of the domain, hence the
+       atomic: see [on_loop_thread]. *)
+  }
 
 let running : running Lwt_dls.t =
-  Lwt_dls.new_key (fun () -> {state = `No; mutex = Mutex.create ()})
+  Lwt_dls.new_key (fun () ->
+    {state = `No; mutex = Mutex.create (); loop_thread = Atomic.make (-1)})
 
 let enter_iter_hooks () = (Lwt_dls.get hooks).enter_iter
 let leave_iter_hooks () = (Lwt_dls.get hooks).leave_iter
@@ -88,9 +96,40 @@ let finished () =
   let r = Lwt_dls.get running in
   Mutex.lock r.mutex;
   r.state <- `No;
+  Atomic.set r.loop_thread (-1);
   Mutex.unlock r.mutex
 
-let run p =
+(* See the interface. *)
+let on_loop_thread () =
+  let t = Atomic.get (Lwt_dls.get running).loop_thread in
+  t < 0 || t = Thread.id (Thread.self ())
+
+(* Process-wide, unlike the hooks above: [Lwt_multicore] adds one when it is
+   initialized, on whatever domain, and it must apply to every loop. Kept in the
+   order they were added, which is the order they run in: adding is rare,
+   running is at every [run]. *)
+let loop_start_hooks : (unit -> unit) list Atomic.t = Atomic.make []
+
+let rec add_loop_start_hook f =
+  let hooks = Atomic.get loop_start_hooks in
+  if not (Atomic.compare_and_set loop_start_hooks hooks (hooks @ [f]))
+  then add_loop_start_hook f
+
+(* See the interface. A loop that is already running on the calling thread, when
+   a library is loaded by [Dynlink] for instance, would otherwise wait for its
+   next [run]. Another system thread of the same domain must not run [f] while
+   the loop runs. *)
+let on_loop_start f =
+  add_loop_start_hook f;
+  let r = Lwt_dls.get running in
+  if Atomic.get r.loop_thread = Thread.id (Thread.self ()) then f ()
+
+let run_loop_start_hooks () =
+  List.iter (fun f -> f ()) (Atomic.get loop_start_hooks)
+
+(* [start_hooks] is [false] only for the drain of the exit hooks below: a domain
+   that is exiting starts no new work. *)
+let run_with ~start_hooks p =
   (* Fail in case a call to Lwt_main.run is nested under another invocation of
      Lwt_main.run on this domain. Another domain running its own loop is not a
      nested call. *)
@@ -128,6 +167,7 @@ let run p =
           `From_somewhere
         in
         r.state <- called_from;
+        Atomic.set r.loop_thread (Thread.id (Thread.self ()));
         None
   in
   Mutex.unlock r.mutex;
@@ -140,10 +180,18 @@ let run p =
      the [match]. *)
   match
     (Lwt_unix.install_sigchld_handler [@alert "-trespassing"]) ();
+    if start_hooks then run_loop_start_hooks ();
     run p
   with
   | result -> finished (); result
-  | exception exn when Lwt.Exception_filter.run exn -> finished (); raise exn
+  | exception exn ->
+      (* Any exception, including the runtime's: the flag must be cleared, or
+         every later Lwt_main.run on this domain would report a nested call. *)
+      let bt = Printexc.get_raw_backtrace () in
+      finished ();
+      Printexc.raise_with_backtrace exn bt
+
+let run p = run_with ~start_hooks:true p
 
 let rec call_hooks () =
   match Lwt_sequence.take_opt_l (exit_hooks ()) with
@@ -162,7 +210,7 @@ let drain () =
     Lwt.abandon_wakeups ();
     (Lwt_unix.wake_pending_notifications [@alert "-trespassing"]) ();
     finished ();
-    run (call_hooks ())
+    run_with ~start_hooks:false (call_hooks ())
   end
 
 let () = drain_exit_hooks := drain
