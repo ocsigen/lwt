@@ -1815,8 +1815,11 @@ let establish_server_deprecated ?fd ?buffer_size ?backlog sockaddr f =
 let owned ch = (resolve ch).channel.owner = Lwt_dls.self_token ()
 let ignore_close ch = if owned ch then ignore (close ch)
 
-(* On the channel's own domain: the finalizer and the registry are those of
-   the calling domain. *)
+(* Closes the channel when it is collected, if its finalizer runs on the
+   channel's own domain. On a domain other than the main one, the channel is
+   also closed when that domain exits. Meant for the channels of a stream or a
+   process, which the user never closes. Must be called on the channel's own
+   domain: the finalizer and the registry are those of the calling domain. *)
 let close_on_finalise ch =
   check_owner ch.channel.owner;
   Gc.finalise ignore_close ch;
