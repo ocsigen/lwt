@@ -872,13 +872,15 @@ end = struct
     let new_storage = Lwt_storage.set key value sched.current_storage in
     let saved_storage = sched.current_storage in
     sched.current_storage <- new_storage;
-    try
-      let result = f () in
-      sched.current_storage <- saved_storage;
-      result
-    with exn when Exception_filter.run exn ->
-      sched.current_storage <- saved_storage;
-      raise exn
+    (* Restore the storage on any exception, including the runtime's. *)
+    match f () with
+    | result ->
+        sched.current_storage <- saved_storage;
+        result
+    | exception exn ->
+        let bt = Printexc.get_raw_backtrace () in
+        sched.current_storage <- saved_storage;
+        Printexc.raise_with_backtrace exn bt
 
   (* For [Lwt.Private]: functions, since a [ref] could not be per domain. *)
   let get_current_storage () = (self_sched ()).current_storage

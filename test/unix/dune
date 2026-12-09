@@ -202,8 +202,8 @@
  (libraries lwt lwt.unix threads)
  (modules notification_reentry))
 
-; Lwt_main.run and Lwt.wakeup_later after an exception that the filter lets
-; through.
+; Lwt_main.run, Lwt.wakeup_later and Lwt.with_value after an exception that
+; the filter lets through.
 
 (test
  (name run_after_fatal)

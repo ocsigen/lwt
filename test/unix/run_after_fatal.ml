@@ -5,7 +5,8 @@
    through, such as Stack_overflow, has escaped it. The exception comes from a
    callback run inside a nested wake-up, or from a deferred callback.
    Afterwards, callbacks must still run: otherwise the resolution loop would
-   stay entered, and they would be deferred forever. *)
+   stay entered, and they would be deferred forever. Lwt.with_value restores
+   the storage after such an exception too. *)
 
 let failures = ref 0
 
@@ -55,6 +56,13 @@ let callbacks_still_run () =
   let again = Lwt_main.run (Lwt.map (fun () -> true) (Lwt_unix.sleep 0.01)) in
   check "Lwt_main.run can be called again" again
 
+let storage_restored () =
+  let key = Lwt.new_key () in
+  (match Lwt.with_value key (Some ()) (fun () -> raise Stack_overflow) with
+  | () -> ()
+  | exception Stack_overflow -> ());
+  check "Lwt.with_value restores the storage" (Lwt.get key = None)
+
 let () =
   let p, u = Lwt.wait () in
   let q, v = Lwt.wait () in
@@ -69,5 +77,6 @@ let () =
   escapes "the exception of a deferred callback escapes Lwt_main.run" (fun () ->
     Lwt.wakeup_later u ());
   callbacks_still_run ();
+  storage_restored ();
   if !failures > 0 then exit 1;
   print_endline "Lwt_main.run after a runtime exception: ok"
