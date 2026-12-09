@@ -56,7 +56,9 @@ module CELL : sig
   val set : 'a t -> 'a -> unit
 
   val close : 'a t -> unit
-  (** A value already set is still returned by the next [get]. *)
+  (** Closes the cell: [get] no longer waits for a value, it returns [None]
+      once the cell is empty. A value set before [close] is not lost: the next
+      [get] still returns it. *)
 end = struct
   type 'a t =
     { m : Mutex.t
