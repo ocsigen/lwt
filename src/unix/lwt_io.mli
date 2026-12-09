@@ -75,20 +75,24 @@ val mode : 'a channel -> 'a mode
 (** {2 Well-known instances} *)
 
 val stdin : input_channel
-(** The standard input, it reads data from {!Lwt_unix.stdin} *)
+(** The standard input, it reads data from {!Lwt_unix.stdin}. There is one
+    channel per domain, see {!stdout}. *)
 
 val stdout : output_channel
 (** The standard output, it writes data to {!Lwt_unix.stdout}.
 
-    This value stands for one channel per domain. Each domain that uses it has
-    its own buffer over the same descriptor. The buffer is flushed when that
-    domain exits. For the main domain, that is when the process exits.
+    Lwt maintains one [stdout] channel for each domain, each with its own
+    buffer and state over the same descriptor. A buffer is flushed onto
+    {!Lwt_unix.stdout} by {!flush}, when it is full, and otherwise soon after a
+    write, once the loop of its domain runs again. Output from several domains
+    therefore interleaves at flushes, not byte by byte.
 
-    Output from several domains therefore interleaves at flushes, not byte by
-    byte.
+    Closing it from a domain other than the main one flushes the buffer and
+    closes the channel of that domain. The descriptor stays open for the other
+    domains.
 
-    Closing it from a domain other than the main one flushes and closes the
-    channel of that domain. The descriptor stays open for the other domains.
+    The buffer of a domain is also flushed when that domain exits. For the main
+    domain, that is when the process exits.
 
     The same holds for {!stderr} and {!stdin}. When several domains read
     standard input, each buffer takes its own chunks of it, so each domain sees
@@ -96,7 +100,7 @@ val stdout : output_channel
 
 val stderr : output_channel
 (** The standard output for error messages, it writes data to
-    {!Lwt_unix.stderr} *)
+    {!Lwt_unix.stderr}. There is one channel per domain, see {!stdout}. *)
 
 val zero : input_channel
 (** Inputs which returns always ['\x00'] *)
