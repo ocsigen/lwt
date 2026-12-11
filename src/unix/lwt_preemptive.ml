@@ -9,11 +9,9 @@
 module Lwt_sequence = Lwt_sequence
 open Lwt.Infix
 
-(* One pool per loop, because a domain does not terminate while one of its
-   threads runs: a shared pool would keep a spawned domain alive. A loop's
-   pool is touched by its own domain only, so it needs no lock, and its
-   workers end when its domain exits. See the interface for the bounds and
-   [run_in_main]. *)
+(* Each loop has its own pool of worker threads. A shared pool would keep
+   spawned domains alive, since a domain does not terminate while one of its
+   threads runs. *)
 [@@@alert "-trespassing"]
 
 module Lwt_dls = Lwt_dls
@@ -24,11 +22,9 @@ module Lwt_dls = Lwt_dls
    | Parameters                                                      |
    +-----------------------------------------------------------------+ *)
 
-(* Settings shared by every loop and applied per loop. They are read and
-   written from any domain, hence atomics. *)
-
-(* The minimum and maximum numbers of preemptive threads, per loop. One atomic
-   for both, so that a reader never sees a minimum above the maximum. *)
+(* The minimum and maximum numbers of worker threads of each loop. Any domain
+   may set them, and both are in one atomic, so that a reader never sees a
+   minimum above the maximum. *)
 let bounds = Atomic.make (0, 0)
 let max_threads () = snd (Atomic.get bounds)
 
@@ -55,9 +51,8 @@ module CELL : sig
   val set : 'a t -> 'a -> unit
 
   val close : 'a t -> unit
-  (** Closes the cell: [get] no longer waits for a value, it returns [None]
-      once the cell is empty. A value set before [close] is not lost: the next
-      [get] still returns it. *)
+  (** After [close], [get] no longer waits. It still returns a value set before
+      [close], and [None] once the cell is empty. *)
 end = struct
   type 'a t =
     { m : Mutex.t
@@ -103,23 +98,21 @@ type thread =
        Atomic because the worker writes it and its loop reads it. *)
   }
 
-(* Per loop, and touched by its own domain only. *)
+(* Only used by the domain that owns it, so it needs no lock. *)
 type pool =
   { free : thread Queue.t (* Free workers. *)
   ; waiters : thread Lwt.u Lwt_sequence.t
-    (* Callers waiting for a free worker. The promises belong to this
-       domain. *)
+    (* Callers waiting for a free worker. *)
   ; mutable count : int (* How many workers this loop has created. *)
   ; mutable all : thread list
-    (* Every worker created, so that they can be joined at domain exit. *)
+    (* Every worker, to join them when the domain exits. *)
   ; stopping : bool Atomic.t
-    (* Set at domain exit: tells a worker to stop looping. Read by the workers,
-       hence atomic. *)
+    (* Set when the domain exits. Atomic, since the workers read it. *)
   ; pending : (unit -> bool) Lwt_sequence.t
-    (* For each detached call whose result has not reached this loop yet, a
-       function that resolves its promise if the task has run, and says whether
-       it did. [shutdown] calls them once the workers are joined, so that a
-       promise does not stay pending when its notification is not handled. *)
+    (* The detached calls whose notification has not been handled yet. Each
+       function resolves the promise if the task has run, and returns whether
+       it did. [shutdown] calls them, since the loop may never handle these
+       notifications. *)
   }
 
 let shutdown_pool : (pool -> unit) ref = ref (fun _ -> ())
@@ -134,12 +127,12 @@ let pool_slot : pool Lwt_dls.t =
       ; stopping = Atomic.make false
       ; pending = Lwt_sequence.create () }
     in
-    (* Not on the main domain: at the exit of the process, this would wait for
-       every detached computation, for ever if one blocks.
+    (* Not on the main domain, where it would make the process wait for every
+       detached computation at exit, possibly for ever.
 
-       A pool first created during the exit of its domain, by an exit hook that
-       detaches, is never shut down: OCaml does not run a callback registered
-       then. Its workers then keep the domain alive. *)
+       A pool first created while its domain exits is never shut down, since
+       OCaml ignores a [Domain.at_exit] registered then. Its workers then keep
+       the domain alive. *)
     if not (Lwt_dls.is_main_domain ())
     then Lwt_dls.at_domain_exit (fun () -> !shutdown_pool pool);
     pool)
@@ -150,7 +143,7 @@ let[@inline] self_pool () = Lwt_dls.get pool_slot
 let rec worker_loop pool worker =
   match CELL.get worker.task_cell with
   | None ->
-      (* Closed by [shutdown]: the domain is exiting. *)
+      (* Closed by [shutdown]. *)
       ()
   | Some (id, task) -> worker_task pool worker id task
 
@@ -159,8 +152,7 @@ and worker_task pool worker id task =
   (* If there is too much threads, exit. This can happen if the user
      decreased the maximum: *)
   if pool.count > max_threads () then Atomic.set worker.reuse false;
-  (* Tell the loop that submitted this task that the work is done. The id names
-     that loop's notification channel. *)
+  (* Wake the loop that submitted the task. *)
   Lwt_unix.send_notification id;
   if Atomic.get worker.reuse && not (Atomic.get pool.stopping)
   then worker_loop pool worker
@@ -189,29 +181,29 @@ let get_worker pool =
   then Lwt.return (make_worker pool)
   else (Lwt.add_task_r [@ocaml.warning "-3"]) pool.waiters
 
-(* Ends this loop's workers and waits for them, so that the domain can
-   terminate. The cell of every worker is closed, not only those of the free
-   ones. A worker that finished its task after the loop stopped waits for
-   another task, but it is not in [free]: only the loop puts workers back
-   there. Once its cell is closed, a waiting worker leaves, after running a
-   task already in the cell. A busy worker sees [stopping] once its task is
-   done, and joining it waits for that.
+(* Stops this loop's workers and waits for them, so that the domain can
+   terminate.
 
-   This may run before or after [Lwt_main]'s drain of exit hooks. A worker
-   created after [shutdown], by an exit hook that detaches, sees [stopping],
-   leaves after its one task, and is joined by [detach]. *)
+   The cells of all workers are closed, not only those of the free ones. A
+   worker that finished its task after the loop stopped waits on its cell
+   without being in [free], since only the loop puts workers back there. A
+   waiting worker leaves once its cell is closed, after running a task already
+   in it. A busy worker leaves after its task, when it sees [stopping].
+
+   This may run before or after the exit hooks of [Lwt_main]. A worker that an
+   exit hook creates after [shutdown] leaves after its one task, and
+   [run_task] joins it. *)
 let shutdown pool =
   Atomic.set pool.stopping true;
   List.iter (fun worker -> CELL.close worker.task_cell) pool.all;
-  (* The free workers leave now. A busy one is counted down by the [detach]
-     that holds it, once its task is done. *)
+  (* The free workers leave now. [run_task] counts down each busy one when its
+     task is done. *)
   pool.count <- pool.count - Queue.length pool.free;
   Queue.clear pool.free;
   List.iter (fun worker -> Thread.join worker.thread) pool.all;
   pool.all <- [];
-  (* Every task given to a worker is done now. Resolve the promises whose
-     notification has not been handled: the loop may not run again, or its
-     channel may be retired already. *)
+  (* All tasks are done now. Resolve the promises whose notification has not
+     been handled, since the loop may not run again. *)
   Lwt_sequence.iter_node_l
     (fun node -> if Lwt_sequence.get node () then Lwt_sequence.remove node)
     pool.pending
@@ -224,8 +216,7 @@ let () = shutdown_pool := shutdown
 
 let get_bounds () = Atomic.get bounds
 
-(* Launch new workers, but not after [shutdown], since nothing would end
-   them: *)
+(* Not after [shutdown], since nothing would end the new workers. *)
 let launch_workers min =
   let pool = self_pool () in
   if not (Atomic.get pool.stopping)
@@ -234,14 +225,14 @@ let launch_workers min =
       add_worker pool (make_worker pool)
     done
 
-(* The bounds are process-wide; the workers they launch are this loop's. *)
+(* The bounds apply to every loop, but only this loop's workers are launched
+   now. *)
 let set_bounds (min, max) =
   if min < 0 || max < min then invalid_arg "Lwt_preemptive.set_bounds";
   Atomic.set bounds (min, max);
   launch_workers min
 
-(* Whether the bounds have been set, per loop: a domain arriving later must
-   still get its own minimum of workers. *)
+(* Per loop, so that each loop launches its own minimum of workers. *)
 let initialized : bool ref Lwt_dls.t = Lwt_dls.new_key (fun () -> ref false)
 
 let init min max _errlog =
@@ -276,8 +267,6 @@ let nbthreadsbusy () =
 
 let init_result = Result.Error (Failure "Lwt_preemptive.detach")
 
-(* Gives the task to the worker, waits for its result, then puts the worker
-   back, or joins it. *)
 let run_task pool worker id task waiter =
   Lwt.finalize
     (fun () ->
@@ -294,9 +283,8 @@ let run_task pool worker id task waiter =
          (* Or wait for the thread to terminates, to free its associated
             resources: *)
          Thread.join worker.thread;
-         (* After [shutdown], no worker goes back to the pool. So a caller
-            still waiting for one gets a new worker, which leaves after its
-            task. *)
+         (* After [shutdown], workers no longer go back to the pool, so a
+            caller still waiting gets a new one. It leaves after its task. *)
          if Atomic.get pool.stopping
          then
            match Lwt_sequence.take_opt_l pool.waiters with
@@ -308,8 +296,8 @@ let run_task pool worker id task waiter =
 let detach f args =
   if (Lwt_unix.notification_channel_closed [@alert "-trespassing"]) ()
   then
-    (* The domain has exited, and its loop can no longer be told that a worker
-       is done. So [f] runs here. *)
+    (* The domain has exited, and a worker could no longer wake its loop. Run
+       [f] here instead, as [Lwt_unix.run_job] does with jobs. *)
     match f args with
     | v -> Lwt.return v
     | exception exn when Lwt.Exception_filter.run exn -> Lwt.fail exn
@@ -320,8 +308,8 @@ let detach f args =
       try result := Result.Ok (f args)
       with exn when Lwt.Exception_filter.run exn -> result := Result.Error exn
     in
-    (* The notification first, before anything that may take or start a
-       worker: if it failed, nothing would end that worker. *)
+    (* Create the notification before taking or starting a worker. If creating
+       it failed afterwards, nothing would end that worker. *)
     let waiter, wakener = Lwt.wait () in
     let complete () =
       if Lwt.state waiter = Lwt.Sleep then Lwt.wakeup_result wakener !result
