@@ -51,7 +51,7 @@ let output : output mode = Output
 (* A channel state *)
 type 'mode state =
   | Busy_primitive (* A primitive is running on the channel *)
-  | Busy_atomic of 'mode channel
+  | Busy_atomic of 'mode wrapper
     (* An atomic operations is being performed on the channel. The
        argument is the temporary atomic wrapper. *)
   | Waiting_for_busy (* A queued operation has not yet started. *)
@@ -62,7 +62,7 @@ type 'mode state =
   | Invalid
 
 (* A wrapper, which ensures that io operations are atomic: *)
-and 'mode channel =
+and 'mode wrapper =
   { mutable state : 'mode state
   ; channel : 'mode _channel (* The real channel *)
   ; mutable queued : unit Lwt.u Lwt_sequence.t [@ocaml.warning "-69"]
@@ -72,7 +72,8 @@ and 'mode _channel =
   { owner : Lwt_dls.token
     (* The domain that created the channel. Kept here rather than in the
        wrappers that [atomic] builds, which share this record. Checked in
-       [primitive], [atomic], [abort] and the single-character fast paths. *)
+       [primitive_wrapper], [atomic], [abort_wrapper] and the single-character
+       fast paths. *)
   ; mutable buffer : Lwt_bytes.t
   ; mutable length : int
   ; mutable ptr : int (* Current position *)
@@ -85,7 +86,7 @@ and 'mode _channel =
   ; abort_wakener : int Lwt.u
   ; mutable auto_flushing : bool
     (* Whether the auto-flusher is currently running or not *)
-  ; main : 'mode channel (* The main wrapper *)
+  ; main : 'mode wrapper (* The main wrapper *)
   ; close : unit Lwt.t Lazy.t (* Close function *)
   ; mode : 'mode mode (* The channel mode *)
   ; mutable offset : int64 (* Number of bytes really read/written *)
@@ -102,6 +103,12 @@ and typ =
 
 [@@@ocaml.warning "+69"]
 
+(* [Per_domain] is for the standard channels, [zero] and [null], which stand
+   for one channel per domain. *)
+type 'mode channel =
+  | One of 'mode wrapper
+  | Per_domain of 'mode wrapper Lwt_dls.t
+
 type input_channel = input channel
 type output_channel = output channel
 
@@ -111,7 +118,10 @@ type direct_access =
   ; mutable da_max : int
   ; da_perform : unit -> int Lwt.t }
 
-let mode wrapper = wrapper.channel.mode
+(* The calling domain's wrapper. This is the only way to get a [wrapper] from a
+   [channel]. *)
+let[@inline] resolve = function One w -> w | Per_domain key -> Lwt_dls.get key
+let mode wrapper = (resolve wrapper).channel.mode
 
 (* +-----------------------------------------------------------------+
    | Creations, closing, locking, ...                                |
@@ -128,19 +138,35 @@ let mode wrapper = wrapper.channel.mode
 
    The counter is shared by all domains, and atomic. Bucket spread only
    matters inside one table, so a per-domain counter would not help. *)
-let hash_output_channel =
+let hash_channel =
   let index = Atomic.make 0 in
   fun () -> Atomic.fetch_and_add index 1
 
 module Outputs = Weak.Make (struct
-    type t = output_channel
+    type t = output wrapper
 
-    let hash _ = hash_output_channel ()
+    let hash _ = hash_channel ()
     let equal = ( == )
+  end)
+
+(* A wrapper of either mode. Unboxed, so that the weak table below holds the
+   wrapper itself, not a box that would be collected at once. *)
+type hidden = Hidden : 'mode wrapper -> hidden [@@unboxed]
+
+module Hidden = Weak.Make (struct
+    type t = hidden
+
+    let hash _ = hash_channel ()
+
+    (* Physical equality of the channels, compared through a field whose type
+       does not depend on the mode. *)
+    let equal (Hidden a) (Hidden b) =
+      a.channel.abort_waiter == b.channel.abort_waiter
   end)
 
 let position : type mode. mode channel -> int64 =
  fun wrapper ->
+  let wrapper = resolve wrapper in
   let ch = wrapper.channel in
   match ch.mode with
   | Input -> Int64.sub ch.offset (Int64.of_int (ch.max - ch.ptr))
@@ -155,6 +181,7 @@ let invalid_channel ch =
   Failure (Printf.sprintf "temporary atomic channel %s no more valid" (name ch))
 
 let is_busy ch =
+  let ch = resolve ch in
   match ch.state with
   | Invalid -> raise (invalid_channel ch.channel)
   | Idle | Closed -> false
@@ -270,7 +297,7 @@ let auto_flush oc =
 (* A ``locked'' channel is a channel in the state [Busy_primitive] or
    [Busy_atomic] *)
 
-let unlock : type m. m channel -> unit =
+let unlock : type m. m wrapper -> unit =
  fun wrapper ->
   match wrapper.state with
   | Busy_primitive | Busy_atomic _ ->
@@ -305,7 +332,7 @@ let unlock : type m. m channel -> unit =
       assert false
 
 (* Wrap primitives into atomic io operations: *)
-let primitive f wrapper =
+let primitive_wrapper f wrapper =
   check_owner wrapper.channel.owner;
   match wrapper.state with
   | Idle ->
@@ -331,8 +358,11 @@ let primitive f wrapper =
   | Closed -> Lwt.fail (closed_channel wrapper.channel)
   | Invalid -> Lwt.fail (invalid_channel wrapper.channel)
 
+let primitive f ch = primitive_wrapper f (resolve ch)
+
 (* Wrap a sequence of io operations into an atomic operation: *)
 let atomic f wrapper =
+  let wrapper = resolve wrapper in
   check_owner wrapper.channel.owner;
   match wrapper.state with
   | Idle ->
@@ -343,7 +373,7 @@ let atomic f wrapper =
       in
       wrapper.state <- Busy_atomic tmp_wrapper;
       Lwt.finalize
-        (fun () -> f tmp_wrapper)
+        (fun () -> f (One tmp_wrapper))
         (fun () ->
            (* The temporary wrapper is no more valid: *)
            tmp_wrapper.state <- Invalid;
@@ -364,7 +394,7 @@ let atomic f wrapper =
           in
           wrapper.state <- Busy_atomic tmp_wrapper;
           Lwt.finalize
-            (fun () -> f tmp_wrapper)
+            (fun () -> f (One tmp_wrapper))
             (fun () ->
                tmp_wrapper.state <- Invalid;
                unlock wrapper;
@@ -375,12 +405,12 @@ let atomic f wrapper =
   | Closed -> Lwt.fail (closed_channel wrapper.channel)
   | Invalid -> Lwt.fail (invalid_channel wrapper.channel)
 
-let rec abort wrapper =
+let rec abort_wrapper wrapper =
   check_owner wrapper.channel.owner;
   match wrapper.state with
   | Busy_atomic tmp_wrapper ->
       (* Close the depest opened wrapper: *)
-      abort tmp_wrapper
+      abort_wrapper tmp_wrapper
   | Closed ->
       (* Double close, just returns the same thing as before *)
       Lazy.force wrapper.channel.close
@@ -393,7 +423,9 @@ let rec abort wrapper =
         (closed_channel wrapper.channel);
       Lazy.force wrapper.channel.close
 
-let close : type mode. mode channel -> unit Lwt.t =
+let abort ch = abort_wrapper (resolve ch)
+
+let close_wrapper : type mode. mode wrapper -> unit Lwt.t =
  fun wrapper ->
   let channel = wrapper.channel in
   if channel.main != wrapper
@@ -404,18 +436,21 @@ let close : type mode. mode channel -> unit Lwt.t =
     match channel.mode with
     | Input ->
         (* Just close it now: *)
-        abort wrapper
+        abort_wrapper wrapper
     | Output ->
         Lwt.catch
           (fun () ->
              (* Performs all pending actions, flush the buffer, then close it: *)
-             primitive
+             primitive_wrapper
                (fun channel ->
-                  safe_flush_total channel >>= fun () -> abort wrapper)
+                  safe_flush_total channel >>= fun () -> abort_wrapper wrapper)
                wrapper)
-          (fun _ -> abort wrapper)
+          (fun _ -> abort_wrapper wrapper)
+
+let close ch = close_wrapper (resolve ch)
 
 let is_closed wrapper =
+  let wrapper = resolve wrapper in
   match wrapper.state with
   | Closed -> true
   | Busy_primitive | Busy_atomic _ | Waiting_for_busy | Idle | Invalid -> false
@@ -425,7 +460,7 @@ let flush_registry registry =
   Lwt_list.iter_p
     (fun wrapper ->
        Lwt.catch
-         (fun () -> primitive safe_flush_total wrapper)
+         (fun () -> primitive_wrapper safe_flush_total wrapper)
          (fun _ -> Lwt.return_unit))
     wrappers
 
@@ -451,6 +486,27 @@ let flush_all () = flush_registry (Lwt_dls.get outputs)
 let () =
   (* Flush all output channels opened by the main domain on exit: *)
   if Lwt_dls.is_main_domain () then Lwt_main.at_exit flush_all
+
+let close_registry registry =
+  let channels = Hidden.fold (fun x l -> x :: l) registry [] in
+  Lwt_list.iter_p
+    (fun (Hidden wrapper) ->
+       Lwt.catch (fun () -> close_wrapper wrapper) (fun _ -> Lwt.return_unit))
+    channels
+
+(* Per domain, the channels registered by [close_on_finalise]. A spawned domain
+   closes them in its last exit hook. After that, their finalizers would run
+   on another domain, which cannot close them. The main domain leaves them to
+   the end of the process. *)
+let hidden : Hidden.t Lwt_dls.t =
+  Lwt_dls.new_key (fun () ->
+    let registry = Hidden.create 8 in
+    if not (Lwt_dls.is_main_domain ())
+    then
+      ignore
+        (Lwt_main.Exit_hooks.add_last (fun () -> close_registry registry)
+         : Lwt_main.Exit_hooks.hook);
+    registry)
 
 let no_seek _pos _cmd =
   Lwt.fail (Failure "Lwt_io.seek: seek not supported on this channel")
@@ -497,7 +553,7 @@ let make : type m.
   (match mode with
   | Input -> ()
   | Output -> Outputs.add (Lwt_dls.get outputs) wrapper);
-  wrapper
+  One wrapper
 
 let of_bytes (type m) ~(mode : m mode) bytes =
   let length = Lwt_bytes.length bytes in
@@ -519,7 +575,7 @@ let of_bytes (type m) ~(mode : m mode) bytes =
     ; offset = (match mode with Output -> 0L | Input -> Int64.of_int length)
     ; typ = Type_bytes }
   and wrapper = {state = Idle; channel = ch; queued = Lwt_sequence.create ()} in
-  wrapper
+  One wrapper
 
 let of_fd : type m.
   ?buffer:Lwt_bytes.t
@@ -550,14 +606,16 @@ let of_unix_fd : type m.
 
 let buffered : type m. m channel -> int =
  fun ch ->
+  let ch = resolve ch in
   match ch.channel.mode with
   | Input -> ch.channel.max - ch.channel.ptr
   | Output -> ch.channel.ptr
 
-let buffer_size ch = ch.channel.length
+let buffer_size ch = (resolve ch).channel.length
 
 let resize_buffer : type m. m channel -> int -> unit Lwt.t =
  fun wrapper len ->
+  let wrapper = resolve wrapper in
   if len < min_buffer_size
   then invalid_arg "Lwt_io.resize_buffer: buffer size too small";
   match wrapper.channel.typ with
@@ -605,7 +663,7 @@ let resize_buffer : type m. m channel -> int -> unit Lwt.t =
             ch.max <- len;
             Lwt.return_unit
       in
-      primitive f wrapper
+      primitive_wrapper f wrapper
 
 module Primitives = struct
   (* This module contains all primitives operations. The operates
@@ -1084,6 +1142,7 @@ end
    +-----------------------------------------------------------------+ *)
 
 let read_char wrapper =
+  let wrapper = resolve wrapper in
   let channel = wrapper.channel in
   check_owner channel.owner;
   let ptr = channel.ptr in
@@ -1094,9 +1153,10 @@ let read_char wrapper =
     channel.ptr <- ptr + 1;
     Lwt.return (Lwt_bytes.unsafe_get channel.buffer ptr)
   end
-  else primitive Primitives.read_char wrapper
+  else primitive_wrapper Primitives.read_char wrapper
 
 let read_char_opt wrapper =
+  let wrapper = resolve wrapper in
   let channel = wrapper.channel in
   check_owner channel.owner;
   let ptr = channel.ptr in
@@ -1105,7 +1165,7 @@ let read_char_opt wrapper =
     channel.ptr <- ptr + 1;
     Lwt.return (Some (Lwt_bytes.unsafe_get channel.buffer ptr))
   end
-  else primitive Primitives.read_char_opt wrapper
+  else primitive_wrapper Primitives.read_char_opt wrapper
 
 let read_line ic = primitive Primitives.read_line ic
 let read_line_opt ic = primitive Primitives.read_line_opt ic
@@ -1129,6 +1189,7 @@ let read_value ic = primitive Primitives.read_value ic
 let flush oc = primitive Primitives.flush oc
 
 let write_char wrapper x =
+  let wrapper = resolve wrapper in
   let channel = wrapper.channel in
   check_owner channel.owner;
   let ptr = channel.ptr in
@@ -1145,7 +1206,7 @@ let write_char wrapper x =
     end
     else Lwt.return_unit
   end
-  else primitive (fun oc -> Primitives.write_char oc x) wrapper
+  else primitive_wrapper (fun oc -> Primitives.write_char oc x) wrapper
 
 let write oc str = primitive (fun oc -> Primitives.write oc str) oc
 let write_line oc x = primitive (fun oc -> Primitives.write_line oc x) oc
@@ -1244,21 +1305,39 @@ let read_lines ic = Lwt_stream.from (fun _ -> read_line_opt ic)
 let write_lines oc lines =
   Lwt_stream.iter_s (fun line -> write_line oc line) lines
 
+(* Each domain gets its own channel, made by [make_one] on first use. Being in
+   that domain's table of outputs, the channel is flushed when the domain
+   exits. The main domain's channel is made now, as it was before channels
+   were per domain. *)
+let per_domain_channel make_one =
+  let key = Lwt_dls.new_key (fun () -> resolve (make_one ())) in
+  ignore (Lwt_dls.get key);
+  Per_domain key
+
 let zero =
-  make ~mode:input ~buffer:(Lwt_bytes.create min_buffer_size)
-    (fun str ofs len ->
-       Lwt_bytes.fill str ofs len '\x00';
-       Lwt.return len)
+  per_domain_channel (fun () ->
+    make ~mode:input ~buffer:(Lwt_bytes.create min_buffer_size)
+      (fun str ofs len ->
+         Lwt_bytes.fill str ofs len '\x00';
+         Lwt.return len))
 
 let null =
-  make ~mode:output ~buffer:(Lwt_bytes.create min_buffer_size)
-    (fun _str _ofs len -> Lwt.return len)
+  per_domain_channel (fun () ->
+    make ~mode:output ~buffer:(Lwt_bytes.create min_buffer_size)
+      (fun _str _ofs len -> Lwt.return len))
 
-(* Do not close standard ios on close, otherwise uncaught exceptions
-   will not be printed *)
-let stdin = of_fd ~mode:input Lwt_unix.stdin
-let stdout = of_fd ~mode:output Lwt_unix.stdout
-let stderr = of_fd ~mode:output Lwt_unix.stderr
+(* The descriptors are shared by every domain (see [Lwt_unix.stdin]). On a
+   domain other than the main one, closing a standard channel leaves the
+   descriptor open. *)
+let standard ~mode fd =
+  per_domain_channel (fun () ->
+    if Lwt_dls.is_main_domain ()
+    then of_fd ~mode fd
+    else of_fd ~close:(fun () -> Lwt.return_unit) ~mode fd)
+
+let stdin = standard ~mode:input Lwt_unix.stdin
+let stdout = standard ~mode:output Lwt_unix.stdout
+let stderr = standard ~mode:output Lwt_unix.stderr
 let fprint oc txt = write oc txt
 let fprintl oc txt = write_line oc txt
 let fprintf oc fmt = Printf.ksprintf (fun txt -> write oc txt) fmt
@@ -1715,14 +1794,26 @@ let establish_server_deprecated ?fd ?buffer_size ?backlog sockaddr f =
   Lwt.ignore_result server_started;
   server
 
-let ignore_close ch = ignore (close ch)
+(* The finalizer may run on another domain once the channel's domain has gone.
+   Closing would raise there, and the exit hook of that domain already closed
+   the channel (see [hidden]). *)
+let owned ch = (resolve ch).channel.owner = Lwt_dls.self_token ()
+let ignore_close ch = if owned ch then ignore (close ch)
+
+(* Closes the channel when it is collected, if its finalizer runs on the
+   channel's own domain. On a domain other than the main one, the channel is
+   also closed when that domain exits. Meant for the channels of a stream or a
+   process, which the user never closes. Must be called on the channel's own
+   domain, since it registers the channel with the calling domain. *)
+let close_on_finalise ch =
+  let wrapper = resolve ch in
+  check_owner wrapper.channel.owner;
+  Gc.finalise ignore_close ch;
+  Hidden.add (Lwt_dls.get hidden) (Hidden wrapper)
 
 let make_stream f lazy_ic =
   let lazy_ic =
-    lazy
-      ( Lazy.force lazy_ic >>= fun ic ->
-        Gc.finalise ignore_close ic;
-        Lwt.return ic )
+    lazy (Lazy.force lazy_ic >>= fun ic -> close_on_finalise ic; Lwt.return ic)
   in
   Lwt_stream.from (fun _ ->
     Lazy.force lazy_ic >>= fun ic ->

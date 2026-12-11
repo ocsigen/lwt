@@ -3,16 +3,32 @@
 
 open Lwt.Infix
 
-type formatter = {commit : unit -> unit Lwt.t; fmt : Format.formatter}
+[@@@alert "-trespassing"]
 
-let write_pending ppft = ppft.commit ()
+module Lwt_dls = Lwt_dls
+
+[@@@alert "+trespassing"]
+
+(* A formatter queues what it prints, so it belongs to one domain, as the
+   channel it prints to does. *)
+type one = {commit : unit -> unit Lwt.t; fmt : Format.formatter}
+
+(* [Per_domain] is for [stdout] and [stderr], which stand for one formatter per
+   domain, like the channels they print to (see [Lwt_io.stdout]). *)
+type formatter = One of one | Per_domain of one Lwt_dls.t
+
+(* The calling domain's formatter. This is the only way to get a [one] from a
+   [formatter]. *)
+let[@inline] resolve = function One f -> f | Per_domain key -> Lwt_dls.get key
+let write_pending ppft = (resolve ppft).commit ()
 
 let flush ppft =
-  Format.pp_print_flush ppft.fmt ();
-  ppft.commit ()
+  let f = resolve ppft in
+  Format.pp_print_flush f.fmt ();
+  f.commit ()
 
-let make_formatter ~commit ~fmt () = {commit; fmt}
-let get_formatter x = x.fmt
+let make_formatter ~commit ~fmt () = One {commit; fmt}
+let get_formatter x = (resolve x).fmt
 
 (** Stream formatter *)
 
@@ -23,13 +39,10 @@ let make_stream () =
   let out_string s i j = push @@ Some (String (s, i, j))
   and flush () = push @@ Some Flush in
   let fmt = Format.make_formatter out_string flush in
-  (* Not sure about that one *)
-  Gc.finalise
-    (fun _ ->
-       (* If the domain that created the stream has exited, another domain runs
-          this finaliser, and [push] refuses it. *)
-       try push None with Lwt.Domain_crossing -> ())
-    fmt;
+  (* [Lwt_gc] runs the function on the domain that registered it. A plain
+     finalizer could run on another domain once this one has gone, and [push]
+     would raise there. *)
+  Lwt_gc.finalise (fun _ -> push None; Lwt.return_unit) fmt;
   let commit () = Lwt.return_unit in
   stream, make_formatter ~commit ~fmt ()
 
@@ -46,25 +59,33 @@ let rec write_orders oc queue =
     let o = Queue.pop queue in
     write_order oc o >>= fun () -> write_orders oc queue
 
-let of_channel oc =
+let one_of_channel oc =
   let q = Queue.create () in
   let out_string s i j = Queue.push (String (s, i, j)) q
   and flush () = Queue.push Flush q in
   let fmt = Format.make_formatter out_string flush in
   let commit () = write_orders oc q in
-  make_formatter ~commit ~fmt ()
+  {commit; fmt}
+
+let of_channel oc = One (one_of_channel oc)
 
 (** Printing functions *)
 
 let kfprintf k ppft fmt =
-  Format.kfprintf (fun _ppf -> k ppft @@ ppft.commit ()) ppft.fmt fmt
+  let f = resolve ppft in
+  Format.kfprintf (fun _ppf -> k ppft @@ f.commit ()) f.fmt fmt
 
 let ikfprintf k ppft fmt =
-  Format.ikfprintf (fun _ppf -> k ppft @@ Lwt.return_unit) ppft.fmt fmt
+  let f = resolve ppft in
+  Format.ikfprintf (fun _ppf -> k ppft @@ Lwt.return_unit) f.fmt fmt
 
 let fprintf ppft fmt = kfprintf (fun _ t -> t) ppft fmt
 let ifprintf ppft fmt = ikfprintf (fun _ t -> t) ppft fmt
-let stdout = of_channel Lwt_io.stdout
-let stderr = of_channel Lwt_io.stderr
+
+let per_domain_formatter oc =
+  Per_domain (Lwt_dls.new_key (fun () -> one_of_channel oc))
+
+let stdout = per_domain_formatter Lwt_io.stdout
+let stderr = per_domain_formatter Lwt_io.stderr
 let printf fmt = fprintf stdout fmt
 let eprintf fmt = fprintf stderr fmt

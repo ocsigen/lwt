@@ -38,21 +38,15 @@ exception Channel_closed of string
 type 'mode channel
 (** Type of buffered byte channels.
 
-    A channel belongs to the domain that created it. Therefore using it from
-    another domain raises {!Lwt.Domain_crossing}.
+    A channel belongs to the domain that created it. Using it from another
+    domain raises {!Lwt.Domain_crossing}.
 
-    The channels {!stdout}, {!stderr}, {!stdin}, {!null} and {!zero} are
-    created when this module is initialized. Therefore they belong to the
-    domain that initialized them.
+    A channel is a mutable buffer with a lock made of Lwt promises. The check
+    keeps another domain from corrupting the buffer.
 
-    For now, another domain can only make channels over descriptors that need
-    no {!Lwt_unix} job. {!Lwt_unix.file_descr} explains which descriptors
-    these are. For example, this makes such a channel:
-    [of_fd (Lwt_unix.of_unix_file_descr ~blocking:false fd)].
-
-    {!of_unix_fd} and {!open_file} make channels that need jobs. Except on
-    Windows, closing a channel also uses a job, so {!close} fails on another
-    domain. *)
+    {!stdin}, {!stdout}, {!stderr}, {!zero} and {!null} can be used from any
+    domain. Each of them stands for one channel per domain, made on first use
+    on that domain. *)
 
 type input
 (** Input mode *)
@@ -81,14 +75,32 @@ val mode : 'a channel -> 'a mode
 (** {2 Well-known instances} *)
 
 val stdin : input_channel
-(** The standard input, it reads data from {!Lwt_unix.stdin} *)
+(** The standard input, it reads data from {!Lwt_unix.stdin}. There is one
+    channel per domain, see {!stdout}. *)
 
 val stdout : output_channel
-(** The standard output, it writes data to {!Lwt_unix.stdout} *)
+(** The standard output, it writes data to {!Lwt_unix.stdout}.
+
+    Lwt maintains one [stdout] channel for each domain, each with its own
+    buffer and state over the same descriptor. A buffer is flushed onto
+    {!Lwt_unix.stdout} by {!flush}, when it is full, and otherwise soon after a
+    write, once the loop of its domain runs again. Output from several domains
+    therefore interleaves at flushes, not byte by byte.
+
+    Closing it from a domain other than the main one flushes the buffer and
+    closes the channel of that domain. The descriptor stays open for the other
+    domains.
+
+    The buffer of a domain is also flushed when that domain exits. For the main
+    domain, that is when the process exits.
+
+    The same holds for {!stderr} and {!stdin}. When several domains read
+    standard input, each buffer takes its own chunks of it, so each domain sees
+    only part of the input. *)
 
 val stderr : output_channel
 (** The standard output for error messages, it writes data to
-    {!Lwt_unix.stderr} *)
+    {!Lwt_unix.stderr}. There is one channel per domain, see {!stdout}. *)
 
 val zero : input_channel
 (** Inputs which returns always ['\x00'] *)
@@ -951,3 +963,8 @@ module Versioned : sig
       @deprecated Use {!Lwt_io.shutdown_server}.
       @since 2.7.0 *)
 end
+
+(**/**)
+
+val close_on_finalise : 'mode channel -> unit
+[@@alert trespassing "Internal to the Lwt packages, keep away."]
