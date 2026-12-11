@@ -19,7 +19,7 @@ open Lwt.Infix
    signal wakes every loop that subscribed to it, and a child's exit wakes the
    loop that waits for it.
 
-   The per-domain state is in [notif_slot] below: the channel, the jobs in
+   The per-domain state is in [domain_state] below: the channel, the jobs in
    flight, the signal subscriptions and the children awaited. *)
 [@@@alert "-trespassing"]
 
@@ -106,7 +106,7 @@ type resource_usage = {ru_utime : float; ru_stime : float}
    that watches it, created on first use. The notification ids this domain
    hands out carry the channel's index, so that a pool thread or a signal
    handler can wake the right loop. *)
-type notif =
+type domain_state =
   { chan : int
   ; event : Lwt_engine.event
   ; jobs : (unit Lwt.t * (exn -> unit)) Lwt_sequence.t
@@ -130,14 +130,14 @@ type notif =
        waits for, woken by its own subscription. *)
   ; mutable sigchld_installed : bool
   ; mutable retired : bool
-    (* Set once the channel is retired at domain exit; see [notif_slot]. *) }
+    (* Set once the channel is retired at domain exit; see [domain_state]. *) }
 
 let rec abort_jobs_aux jobs exn =
   match Lwt_sequence.take_opt_l jobs with
   | Some (_, f) -> f exn; abort_jobs_aux jobs exn
   | None -> ()
 
-let notif_slot : notif Lwt_dls.t =
+let domain_state : domain_state Lwt_dls.t =
   Lwt_dls.new_key (fun () ->
     let fd, chan = new_notification_channel () in
     let event =
@@ -148,7 +148,7 @@ let notif_slot : notif Lwt_dls.t =
         free_notification_channel chan;
         Lwt.reraise exn
     in
-    let notif =
+    let state =
       { chan
       ; event
       ; jobs = Lwt_sequence.create ()
@@ -168,7 +168,7 @@ let notif_slot : notif Lwt_dls.t =
        generation is stale.
 
        A [Domain.at_exit] callback that runs after this one may still use Lwt,
-       but nothing that needs a notification: [live_notif] fails. Giving the
+       but nothing that needs a notification: [live_state] fails. Giving the
        loop a new channel would leak it, since OCaml does not run a callback
        registered during the exit, and there is a fixed number of channels.
        For the same reason, a channel first created in such a callback is
@@ -178,13 +178,13 @@ let notif_slot : notif Lwt_dls.t =
       Lwt_dls.at_domain_exit (fun () ->
         (* Set first, so that a finalizer that runs during the purge cannot add
            a notification after it. *)
-        notif.retired <- true;
+        state.retired <- true;
         (* Fail the jobs still in flight: their completions would come through
            this channel, and nothing would handle them. A later callback that
            waits for one gets the exception, rather than waiting for ever. *)
-        abort_jobs_aux notif.jobs
+        abort_jobs_aux state.jobs
           (Failure "Lwt_unix: the domain exited while the job ran");
-        notif.job_count <- 0;
+        state.job_count <- 0;
         (* Unsubscribe, or the process-wide handler would stay installed for
            nobody, and swallow the signal. *)
         !drop_signal_subscriptions ();
@@ -197,27 +197,27 @@ let notif_slot : notif Lwt_dls.t =
            and the free lands in a buffer that nobody drains any more. *)
         !purge_notifiers chan;
         free_notification_channel chan);
-    notif)
+    state)
 
 let retired () =
   failwith
     "Lwt_unix: this domain has exited, and its loop can no longer be notified"
 
-let[@inline] self_notif () = Lwt_dls.get notif_slot
+let[@inline] self_state () = Lwt_dls.get domain_state
 
 (* For what needs a notification, which fails once the channel is retired. *)
-let[@inline] live_notif () =
-  let notif = Lwt_dls.get notif_slot in
-  if notif.retired then retired () else notif
+let[@inline] live_state () =
+  let state = Lwt_dls.get domain_state in
+  if state.retired then retired () else state
 
-let[@inline] self_channel () = (live_notif ()).chan
+let[@inline] self_channel () = (live_state ()).chan
 
 (* For [Lwt_main], before it registers the drain of exit hooks; see
-   [notif_slot]. *)
-let ensure_channel () = ignore (Lwt_dls.get notif_slot)
+   [domain_state]. *)
+let ensure_channel () = ignore (Lwt_dls.get domain_state)
 
 (* For [Lwt_preemptive], which then runs detached functions directly. *)
-let notification_channel_closed () = (self_notif ()).retired
+let notification_channel_closed () = (self_state ()).retired
 
 (* +-----------------------------------------------------------------+
    | Configuration                                                   |
@@ -415,17 +415,17 @@ external check_job : 'a job -> int -> bool = "lwt_unix_check_job" "noalloc"
 [@@ocaml.warning "-3"]
 
 (* Each of these acts on the calling loop's jobs. *)
-let abort_jobs exn = abort_jobs_aux (self_notif ()).jobs exn
-let cancel_jobs () = abort_jobs_aux (self_notif ()).jobs Lwt.Canceled
+let abort_jobs exn = abort_jobs_aux (self_state ()).jobs exn
+let cancel_jobs () = abort_jobs_aux (self_state ()).jobs Lwt.Canceled
 
 let wait_for_jobs () =
   Lwt.join
-    (Lwt_sequence.fold_l (fun (w, _) l -> w :: l) (self_notif ()).jobs [])
+    (Lwt_sequence.fold_l (fun (w, _) l -> w :: l) (self_state ()).jobs [])
 
 let run_job_aux async_method job result =
   (* Checked before the job starts, since its completion needs a
      notification. *)
-  let notif = live_notif () in
+  let state = live_state () in
   (* Starts the job. *)
   if start_job job async_method
   then
@@ -441,16 +441,16 @@ let run_job_aux async_method job result =
         ( (waiter >>= fun _ -> Lwt.return_unit)
         , fun exn ->
             if Lwt.state waiter = Lwt.Sleep then Lwt.wakeup_exn wakener exn )
-        notif.jobs
+        state.jobs
     in
-    notif.job_count <- notif.job_count + 1;
+    state.job_count <- state.job_count + 1;
     ignore
       begin
         (* Create the notification for asynchronous wakeup. *)
       let notification =
         make_notification ~once:true (fun () ->
           Lwt_sequence.remove node;
-          notif.job_count <- notif.job_count - 1;
+          state.job_count <- state.job_count - 1;
           let result = result job in
           if Lwt.state waiter = Lwt.Sleep then Lwt.wakeup_result wakener result)
       in
@@ -486,7 +486,7 @@ let run_job ?async_method job =
   let async_method = choose_async_method async_method in
   (* Once the channel is retired, a completion can no longer be notified, so
      the job runs synchronously. *)
-  if async_method = Async_none || (self_notif ()).retired
+  if async_method = Async_none || (self_state ()).retired
   then
     try Lwt.return (run_job_sync job)
     with exn when Lwt.Exception_filter.run exn -> Lwt.fail exn
@@ -2599,15 +2599,15 @@ let signal_count () =
   Signal_map.fold
     (fun _signum (_notification, actions) len ->
        len + Lwt_sequence.length actions)
-    (self_notif ()).signals 0
+    (self_state ()).signals 0
 
 (* Subscribes this loop to the signal, if it is not already, and adds the
    handler. The C side wakes every subscribed loop. *)
 let on_signal_full signum handler =
-  let notif = self_notif () in
+  let state = self_state () in
   let id = ref None in
   let _, actions =
-    try Signal_map.find signum notif.signals
+    try Signal_map.find signum state.signals
     with Not_found ->
       let actions = Lwt_sequence.create () in
       let notification =
@@ -2625,8 +2625,8 @@ let on_signal_full signum handler =
        with exn when Lwt.Exception_filter.run exn ->
          stop_notification notification;
          raise exn);
-      notif.signals <-
-        Signal_map.add signum (notification, actions) notif.signals;
+      state.signals <-
+        Signal_map.add signum (notification, actions) state.signals;
       notification, actions
   in
   (* Each handler gets its own id, so that it can disable itself. *)
@@ -2643,10 +2643,10 @@ let disable_signal_handler id =
       (* From its own loop only: the handler list and the subscription belong to
          that loop. *)
       check_owner sh.sh_owner;
-      let notif = self_notif () in
+      let state = self_state () in
       id := None;
       Lwt_sequence.remove sh.sh_node;
-      match Signal_map.find_opt sh.sh_num notif.signals with
+      match Signal_map.find_opt sh.sh_num state.signals with
       | None ->
           (* The subscriptions were dropped when the domain exited. *)
           ()
@@ -2654,7 +2654,7 @@ let disable_signal_handler id =
           if Lwt_sequence.is_empty actions
           then begin
             remove_signal sh.sh_num notification;
-            notif.signals <- Signal_map.remove sh.sh_num notif.signals;
+            state.signals <- Signal_map.remove sh.sh_num state.signals;
             stop_notification notification
           end)
 
@@ -2663,17 +2663,17 @@ let disable_signal_handler id =
 let () =
   drop_signal_subscriptions :=
     fun () ->
-      let notif = self_notif () in
+      let state = self_state () in
       Signal_map.iter
         (fun signum (notification, _) -> remove_signal signum notification)
-        notif.signals;
-      notif.signals <- Signal_map.empty
+        state.signals;
+      state.signals <- Signal_map.empty
 
 (* Subscribing again would not reinstall the handler: only the first
    subscription installs it. The C side counted the subscriptions that need it,
    so it knows whether any does. *)
 let reinstall_signal_handler signum =
-  if Signal_map.mem signum (self_notif ()).signals then reinstall_signal signum
+  if Signal_map.mem signum (self_state ()).signals then reinstall_signal signum
 
 (* +-----------------------------------------------------------------+
    | Processes                                                       |
@@ -2698,7 +2698,7 @@ let fork () =
          The channel keeps its slot and generation, so that the ids made before
          the fork still name it. [fork] runs with a single domain, so there is
          no other channel. *)
-      let old = Lwt_dls.get notif_slot in
+      let old = Lwt_dls.get domain_state in
       Lwt_engine.stop_event old.event;
       let fd = reset_notification_channel old.chan in
       let event =
@@ -2708,9 +2708,9 @@ let fork () =
          empty and cancel, so its count starts again at zero. The closures of
          those jobs still refer to the old record, so a job that completes
          after all does not count down in the new one. *)
-      Lwt_dls.set notif_slot {old with event; job_count = 0};
+      Lwt_dls.set domain_state {old with event; job_count = 0};
       (* Collect all pending jobs. *)
-      let jobs = (self_notif ()).jobs in
+      let jobs = (self_state ()).jobs in
       let l = Lwt_sequence.fold_l (fun (_, f) l -> f :: l) jobs [] in
       (* Remove them all. *)
       Lwt_sequence.iter_node_l Lwt_sequence.remove jobs;
@@ -2744,12 +2744,12 @@ let do_wait4 flags pid =
   else stub_wait4 flags pid
 
 (* Reports on the calling loop's waits. *)
-let wait_count () = Lwt_sequence.length (self_notif ()).wait_children
+let wait_count () = Lwt_sequence.length (self_state ()).wait_children
 
 (* Reaps the children this loop is waiting for, on SIGCHLD. Two loops waiting
    for any child race for whichever exits. *)
 let sigchld_handler () =
-  let wait_children = (self_notif ()).wait_children in
+  let wait_children = (self_state ()).wait_children in
   Lwt_sequence.iter_node_l
     begin fun node ->
       let wakener, flags, pid = Lwt_sequence.get node in
@@ -2771,13 +2771,13 @@ let sigchld_handler () =
    more: [Lwt_main.run] calls this, and must still work in a late
    [Domain.at_exit] callback. Waiting for a child then fails instead. *)
 let install_sigchld_handler () =
-  let notif = self_notif () in
-  if not (notif.sigchld_installed || notif.retired)
+  let state = self_state () in
+  if not (state.sigchld_installed || state.retired)
   then begin
     if not Sys.win32
     then ignore (on_signal Sys.sigchld (fun _ -> sigchld_handler ()));
     (* Set after subscribing, so that a failed subscription is tried again. *)
-    notif.sigchld_installed <- true
+    state.sigchld_installed <- true
   end
 
 let _waitpid flags pid =
@@ -2799,7 +2799,7 @@ let waitpid =
         else begin
           let res, w = Lwt.task () in
           let node =
-            Lwt_sequence.add_l (w, flags, pid) (live_notif ()).wait_children
+            Lwt_sequence.add_l (w, flags, pid) (live_state ()).wait_children
           in
           Lwt.on_cancel res (fun _ -> Lwt_sequence.remove node);
           res >>= fun (pid, status, _) -> Lwt.return (pid, status)
@@ -2819,7 +2819,7 @@ let wait4 flags pid =
     else begin
       let res, w = Lwt.task () in
       let node =
-        Lwt_sequence.add_l (w, flags, pid) (live_notif ()).wait_children
+        Lwt_sequence.add_l (w, flags, pid) (live_state ()).wait_children
       in
       Lwt.on_cancel res (fun _ -> Lwt_sequence.remove node);
       res
@@ -2971,4 +2971,4 @@ module Versioned = struct
 end
 
 let write_job_count_runtimte_event () =
-  Lwt_rte.emit_job_count (self_notif ()).job_count
+  Lwt_rte.emit_job_count (self_state ()).job_count
