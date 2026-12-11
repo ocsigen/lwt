@@ -34,9 +34,10 @@ let hooks : hooks Lwt_dls.t =
   Lwt_dls.new_key (fun () ->
     if not (Lwt_dls.is_main_domain ())
     then begin
-      (* The engine, then the channel, then the drain: domain exit callbacks
-         run last-registered first, so the drain runs while both still exist,
-         and the channel goes before the engine that watches it. *)
+      (* Domain exit callbacks run in reverse order of registration. Creating
+         the engine, then the channel, then registering the drain makes the
+         drain run while both still exist, and the channel go before the
+         engine that watches it. *)
       ignore (Lwt_engine.get () : Lwt_engine.t);
       (Lwt_unix.ensure_channel [@alert "-trespassing"]) ();
       Lwt_dls.at_domain_exit (fun () -> !drain_exit_hooks ())
