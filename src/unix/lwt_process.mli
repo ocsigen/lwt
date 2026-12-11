@@ -5,13 +5,15 @@
 
 (** This module allows you to spawn processes and communicate with them.
 
-    On Unix, processes are spawned with [posix_spawnp] when available
-    (and when [?cwd] is [None]); otherwise they use {!Lwt_unix.fork}.
-    They also use it for a script without a [#!] line, which
-    [posix_spawnp] cannot run. Windows uses [CreateProcess].
+    On Unix, processes are spawned with [posix_spawnp] by default.
+    [posix_spawnp] is safe to use even after domains have been started.
 
-    {!Lwt_unix.fork} fails once any domain has been spawned. Spawning
-    without it, and waiting for a process, work on any domain. *)
+    Processes are spawned with {!Lwt_unix.fork} when [posix_spawnp] is not
+    available, when [?cwd] is passed, and when the file is a script
+    without a shebang ([#!]) directive.
+    {!Lwt_unix.fork} simply fails after any domain has been started.
+
+    On Windows, processes are spawned with [CreateProcess]. *)
 
 type command = string * string array
 (** A command. The first field is the name of the executable and
