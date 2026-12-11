@@ -10,6 +10,13 @@ external notification_channel_index :
   -> int
   = "lwt_unix_notification_channel_index"
 
+external raw_channel_index : int -> int = "lwt_unix_notification_channel_index"
+
+external notification_channel_ids :
+   int
+  -> int * int
+  = "lwt_unix_notification_channel_ids"
+
 external notification_pending :
    Lwt_unix.notification
   -> int
@@ -263,5 +270,19 @@ let () =
           match Lwt_unix.make_notification ignore with
           | _ -> true
           | exception _ -> false)));
+  (* The purge of a retired channel removes the range of ids its index spans.
+     The index is in the high bits, so from index 128 on the ids are negative.
+     Each range must still hold exactly the ids of its index. *)
+  List.iter
+    (fun i ->
+       let first, last = notification_channel_ids i in
+       check
+         (Printf.sprintf "the ids of channel %d form its range" i)
+         (first < last
+         && raw_channel_index first = i
+         && raw_channel_index last = i
+         && raw_channel_index (first - 1) = (i + 255) mod 256
+         && raw_channel_index (last + 1) = (i + 1) mod 256))
+    [0; 1; 127; 128; 129; 254; 255];
   if !failures > 0 then exit 1;
   print_endline "per-domain notification channels: ok"

@@ -50,10 +50,10 @@ external reset_notification_channel :
   -> Unix.file_descr
   = "lwt_unix_reset_notification_channel"
 
-external notification_channel_index :
+external notification_channel_ids :
    int
-  -> int
-  = "lwt_unix_notification_channel_index"
+  -> int * int
+  = "lwt_unix_notification_channel_ids"
 
 external send_notification : int -> unit = "lwt_unix_send_notification_stub"
 external recv_notifications : int -> int array = "lwt_unix_recv_notifications"
@@ -326,13 +326,18 @@ let rec stop_notification id =
             {t with map = Notifiers.remove id t.map})
   then stop_notification id
 
+(* A channel's ids form one range of keys, so the purge splits it out of the
+   map rather than going through the whole table. *)
 let rec purge chan =
+  let first, last = notification_channel_ids chan in
   let t = Atomic.get notifiers in
-  let map =
-    Notifiers.filter (fun id _ -> notification_channel_index id <> chan) t.map
-  in
-  if map != t.map && not (Atomic.compare_and_set notifiers t {t with map})
-  then purge chan
+  match Notifiers.find_first_opt (fun id -> id >= first) t.map with
+  | Some (id, _) when id <= last ->
+      let below, _, rest = Notifiers.split first t.map in
+      let _, _, above = Notifiers.split last rest in
+      let map = Notifiers.union (fun _ n _ -> Some n) below above in
+      if not (Atomic.compare_and_set notifiers t {t with map}) then purge chan
+  | _ -> ()
 
 let () = purge_notifiers := purge
 
