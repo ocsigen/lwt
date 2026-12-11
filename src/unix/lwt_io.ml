@@ -68,10 +68,8 @@ and 'mode channel =
   ; mutable queued : unit Lwt.u Lwt_sequence.t
         [@ocaml.warning "-69"] (* Queued operations *)
   ; mutable per_domain : 'mode channel Lwt_dls.t option
-    (* [Some] on the standard channels, which stand for one channel per domain.
-       Every entry point resolves such a value into the calling domain's own
-       channel (see [resolve] and [per_domain_channel]). [None] on every
-       other channel. *)
+    (* [Some] for the standard channels, [zero] and [null], which stand for one
+       channel per domain (see [resolve]). *)
   }
 
 and 'mode _channel =
@@ -117,9 +115,8 @@ type direct_access =
   ; mutable da_max : int
   ; da_perform : unit -> int Lwt.t }
 
-(* The calling domain's own channel, for a value that stands for one per domain;
-   the channel itself otherwise. Called by every entry point that touches a
-   channel without going through [primitive] or [atomic], which call it too. *)
+(* The calling domain's own channel. Every entry point must call this, directly
+   or through [primitive] or [atomic]. *)
 let[@inline] resolve wrapper =
   match wrapper.per_domain with None -> wrapper | Some key -> Lwt_dls.get key
 
@@ -151,9 +148,8 @@ module Outputs = Weak.Make (struct
     let equal = ( == )
   end)
 
-(* The channels that [close_on_finalise] registered, of either mode, held
-   weakly: the registry must not keep them alive. Unboxed, so that the table
-   holds the channel itself rather than a box that nothing else holds. *)
+(* A channel of either mode. Unboxed, so that the weak table below holds the
+   channel itself, not a box that would be collected at once. *)
 type hidden = Hidden : 'mode channel -> hidden [@@unboxed]
 
 module Hidden = Weak.Make (struct
@@ -161,8 +157,8 @@ module Hidden = Weak.Make (struct
 
     let hash _ = hash_channel ()
 
-    (* Physical identity of the channel, through a field whose type does not
-       depend on the mode. *)
+    (* Physical equality of the channels, compared through a field whose type
+       does not depend on the mode. *)
     let equal (Hidden a) (Hidden b) =
       a.channel.abort_waiter == b.channel.abort_waiter
   end)
@@ -496,11 +492,10 @@ let close_registry registry =
        Lwt.catch (fun () -> close wrapper) (fun _ -> Lwt.return_unit))
     channels
 
-(* Per domain: the channels that [close_on_finalise] registered, those of a
-   stream or a process, which the user never sees and never closes. A spawned
-   domain closes them in its last exit hook, while its loop still runs: once
-   it has gone, their finalizers run on another domain, which cannot close
-   them (see [ignore_close]). The main domain leaves them to process exit. *)
+(* Per domain, the channels registered by [close_on_finalise]. A spawned domain
+   closes them in its last exit hook. After that, their finalizers would run
+   on another domain, which cannot close them. The main domain leaves them to
+   the end of the process. *)
 let hidden : Hidden.t Lwt_dls.t =
   Lwt_dls.new_key (fun () ->
     let registry = Hidden.create 8 in
@@ -1318,10 +1313,9 @@ let read_lines ic = Lwt_stream.from (fun _ -> read_line_opt ic)
 let write_lines oc lines =
   Lwt_stream.iter_s (fun line -> write_line oc line) lines
 
-(* One value, one channel per domain: on a domain other than the main one,
-   [resolve] gives that domain's channel, made by [make_one] on first use. It
-   is in that domain's table of outputs, so it is flushed when the domain
-   exits. *)
+(* Returns the main domain's channel, which [resolve] maps to the calling
+   domain's own channel, made by [make_one] on first use. Being in that
+   domain's table of outputs, the channel is flushed when the domain exits. *)
 let per_domain_channel make_one =
   let key = Lwt_dls.new_key make_one in
   let main = Lwt_dls.get key in
@@ -1340,10 +1334,9 @@ let null =
     make ~mode:output ~buffer:(Lwt_bytes.create min_buffer_size)
       (fun _str _ofs len -> Lwt.return len))
 
-(* The standard descriptors are shared by every domain (see Lwt_unix.stdin),
-   and only the domain that initialized Lwt_unix may close them. On another
-   domain, closing a standard channel flushes it and marks it closed, but
-   leaves the descriptor open for the other domains. *)
+(* The descriptors are shared by every domain (see [Lwt_unix.stdin]). On a
+   domain other than the main one, closing a standard channel leaves the
+   descriptor open. *)
 let standard ~mode fd =
   per_domain_channel (fun () ->
     if Lwt_dls.is_main_domain ()
@@ -1809,9 +1802,9 @@ let establish_server_deprecated ?fd ?buffer_size ?backlog sockaddr f =
   Lwt.ignore_result server_started;
   server
 
-(* A channel whose domain has gone is not closed here: its finalizer runs on
-   another domain, where closing would raise, and the domain's exit hook closed
-   it already (see [hidden]). *)
+(* The finalizer may run on another domain once the channel's domain has gone.
+   Closing would raise there, and the exit hook of that domain already closed
+   the channel (see [hidden]). *)
 let owned ch = (resolve ch).channel.owner = Lwt_dls.self_token ()
 let ignore_close ch = if owned ch then ignore (close ch)
 
@@ -1819,7 +1812,7 @@ let ignore_close ch = if owned ch then ignore (close ch)
    channel's own domain. On a domain other than the main one, the channel is
    also closed when that domain exits. Meant for the channels of a stream or a
    process, which the user never closes. Must be called on the channel's own
-   domain: the finalizer and the registry are those of the calling domain. *)
+   domain, since it registers the channel with the calling domain. *)
 let close_on_finalise ch =
   check_owner ch.channel.owner;
   Gc.finalise ignore_close ch;
