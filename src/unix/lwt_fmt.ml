@@ -17,8 +17,8 @@ type one = {commit : unit -> unit Lwt.t; fmt : Format.formatter}
    domain, like the channels they print to (see [Lwt_io.stdout]). *)
 type formatter = One of one | Per_domain of one Lwt_dls.t
 
-(* The formatter of the calling domain. A [formatter] has no field to print
-   with: this is the only way to reach one. *)
+(* The calling domain's formatter. This is the only way to get a [one] from a
+   [formatter]. *)
 let[@inline] resolve = function One f -> f | Per_domain key -> Lwt_dls.get key
 let write_pending ppft = (resolve ppft).commit ()
 
@@ -39,9 +39,9 @@ let make_stream () =
   let out_string s i j = push @@ Some (String (s, i, j))
   and flush () = push @@ Some Flush in
   let fmt = Format.make_formatter out_string flush in
-  (* Through [Lwt_gc], which runs the function on the loop that registered it:
-     a plain finalizer may run on another domain once this one has gone, and
-     pushing to the stream from there would raise inside the finalizer. *)
+  (* [Lwt_gc] runs the function on the domain that registered it. A plain
+     finalizer could run on another domain once this one has gone, and [push]
+     would raise there. *)
   Lwt_gc.finalise (fun _ -> push None; Lwt.return_unit) fmt;
   let commit () = Lwt.return_unit in
   stream, make_formatter ~commit ~fmt ()
