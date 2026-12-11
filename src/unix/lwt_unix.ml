@@ -13,14 +13,9 @@ open Lwt.Infix
    | This domain's notification channel                              |
    +-----------------------------------------------------------------+ *)
 
-(* Jobs, signal handlers and child waiting reach Lwt through a notification
-   channel, one per loop. A notification id carries the index of its channel
-   in a C table. So a job completion wakes the loop that submitted the job, a
-   signal wakes every loop that subscribed to it, and a child's exit wakes the
-   loop that waits for it.
-
-   The per-domain state is in [domain_state] below: the channel, the jobs in
-   flight, the signal subscriptions and the children awaited. *)
+(* Each loop has its own notification channel. A notification id encodes the
+   index of its channel, so that job completions, signals and child exits wake
+   the right loop. *)
 [@@@alert "-trespassing"]
 
 module Lwt_dls = Lwt_dls
@@ -29,8 +24,9 @@ let check_owner = Lwt.Private.check_owner
 
 [@@@alert "+trespassing"]
 
-(* Builds the locks that have no static initializer (Windows). Called once, at
-   module initialization, before any other domain exists. *)
+(* Builds the locks that have no static initializer (Windows). Called at
+   module initialization: code that uses Lwt_unix, on any domain, can only run
+   after that. *)
 external init_notifications : unit -> unit = "lwt_unix_init_notifications"
 
 let () = init_notifications ()
@@ -69,18 +65,10 @@ external encode_notification :
   -> int
   = "lwt_unix_encode_notification"
 
-(* Forward references: draining needs [call_notification], and the exit of a
-   domain needs [remove_signal]; both are defined below. Set once, each at the
-   end of its section. *)
+(* Forward references; set once below. *)
 let drain_notifications : (int -> unit) ref = ref (fun _ -> ())
 let drop_signal_subscriptions : (unit -> unit) ref = ref (fun () -> ())
-
-(* Forward reference too, for the same reason: removes a retired channel's
-   entries from the table of notifiers, defined with that table below. *)
 let purge_notifiers : (int -> unit) ref = ref (fun _ -> ())
-
-(* Declared here rather than where they are used, so that the per-domain record
-   below can mention them. *)
 
 type notification = int (* a simple id, carrying its channel's index *)
 
@@ -93,44 +81,29 @@ module Signal_map = Map.Make (struct
 type signal_handler =
   { sh_num : int
   ; sh_node : (int -> unit) Lwt_sequence.node
-  ; sh_owner : Lwt_dls.token
-    (* The loop that registered it: the node above is in that loop's list of
-       handlers, which only that loop may touch. *)
-  }
+  ; sh_owner : Lwt_dls.token (* The loop whose list holds [sh_node]. *) }
 
 and signal_handler_id = signal_handler option ref
 
 type resource_usage = {ru_utime : float; ru_stime : float}
 
-(* Per domain: the channel this loop is woken through, and the engine event
-   that watches it, created on first use. The notification ids this domain
-   hands out carry the channel's index, so that a pool thread or a signal
-   handler can wake the right loop. *)
+(* Per-domain state, created on first use. *)
 type domain_state =
-  { chan : int
-  ; event : Lwt_engine.event
+  { chan : int (* The notification channel that wakes up this loop. *)
+  ; event : Lwt_engine.event (* Watches the channel. *)
   ; jobs : (unit Lwt.t * (exn -> unit)) Lwt_sequence.t
-    (* The jobs this loop has in flight, with the function that aborts each,
-       and their count. Per domain because a completion wakes the loop that
-       submitted the job, so that is the loop that must remove the node and
-       decrement the count. *)
+    (* The jobs in flight, with the function that aborts each. *)
   ; mutable job_count : int
   ; mutable signals : (notification * (int -> unit) Lwt_sequence.t) Signal_map.t
-    (* The signals this loop is subscribed to, with the notification each
-       arrives on and the handlers to run. Per domain because a signal is
-       delivered to every loop that asked for it, on its own channel: the C side
-       keeps one subscriber slot per channel. *)
+    (* The signals this loop subscribed to: the notification each arrives on,
+       and the handlers. *)
   ; wait_children :
       ((int * Unix.process_status * resource_usage) Lwt.u
       * Unix.wait_flag list
       * int)
         Lwt_sequence.t
-    (* Children this loop is waiting for, and whether it has subscribed to
-       SIGCHLD. Per domain for the same reason: each loop reaps the children it
-       waits for, woken by its own subscription. *)
   ; mutable sigchld_installed : bool
-  ; mutable retired : bool
-    (* Set once the channel is retired at domain exit; see [domain_state]. *) }
+  ; mutable retired : bool (* The domain has exited. *) }
 
 let rec abort_jobs_aux jobs exn =
   match Lwt_sequence.take_opt_l jobs with
@@ -141,8 +114,6 @@ let domain_state : domain_state Lwt_dls.t =
   Lwt_dls.new_key (fun () ->
     let fd, chan = new_notification_channel () in
     let event =
-      (* Free the channel if the engine fails, or its slot would leak, and
-         with it the descriptors. *)
       try Lwt_engine.on_readable fd (fun _ -> !drain_notifications chan)
       with exn ->
         free_notification_channel chan;
@@ -158,44 +129,39 @@ let domain_state : domain_state Lwt_dls.t =
       ; sigchld_installed = false
       ; retired = false }
     in
-    (* Retire the channel with the domain. An exit hook may need a job
-       ([Lwt_io.flush_all] does), so the drain of exit hooks must run while the
-       channel lives. On a spawned domain, [Lwt_main] calls {!ensure_channel}
-       before registering its drain, which then runs first. On the main domain,
-       the drain is a [Stdlib.at_exit], which runs after every
-       [Domain.at_exit]. So the channel is never retired there, as the process
-       is ending anyway. The C side drops a later completion, since its
-       generation is stale.
+    (* Retire the channel when the domain exits. Exit hooks may run jobs
+       ([Lwt_io.flush_all] does), so they must run first. This holds since
+       [Lwt_main] calls {!ensure_channel} before registering the callback that
+       runs them, and [Domain.at_exit] callbacks run in reverse order of
+       registration.
 
-       A [Domain.at_exit] callback that runs after this one may still use Lwt,
-       but nothing that needs a notification: [live_state] fails. Giving the
-       loop a new channel would leak it, since OCaml does not run a callback
-       registered during the exit, and there is a fixed number of channels.
-       For the same reason, a channel first created in such a callback is
-       never retired, and its slot leaks. *)
+       The main domain never retires its channel: its exit hooks are a
+       [Stdlib.at_exit], which runs after every [Domain.at_exit].
+
+       Callbacks that run after this one cannot create notifications. We do not
+       give the loop a new channel then, as it could never be freed: OCaml
+       ignores a [Domain.at_exit] registered during the exit. *)
     if not (Lwt_dls.is_main_domain ())
     then
       Lwt_dls.at_domain_exit (fun () ->
         (* Set first, so that a finalizer that runs during the purge cannot add
            a notification after it. *)
         state.retired <- true;
-        (* Fail the jobs still in flight: their completions would come through
-           this channel, and nothing would handle them. A later callback that
-           waits for one gets the exception, rather than waiting for ever. *)
+        (* Fail the jobs in flight, since their completions would arrive on
+           this channel, which nobody will read any more. *)
         abort_jobs_aux state.jobs
           (Failure "Lwt_unix: the domain exited while the job ran");
         state.job_count <- 0;
-        (* Unsubscribe, or the process-wide handler would stay installed for
-           nobody, and swallow the signal. *)
+        (* Unsubscribe from signals, or the process-wide handler would stay
+           installed with no loop to deliver to. *)
         !drop_signal_subscriptions ();
         Lwt_engine.stop_event event;
-        (* Forget this loop's notifications before the slot is freed. Once it
-           is free, another domain may take it and register notifications with
-           the same index, and a later purge would remove those too. Left in
-           the table, ours would leak, and after 256 reuses of the slot a stale
-           id would reach its new owner. A notification sent between the purge
-           and the free lands in a buffer that nobody drains any more. *)
+        (* Purge before freeing the channel. Once it is freed, another domain
+           may reuse its index, and the purge would remove its notifications
+           too. *)
         !purge_notifiers chan;
+        (* A notification sent between the purge and the free lands in a buffer
+           that is ignored, so the two need not be atomic. *)
         free_notification_channel chan);
     state)
 
@@ -205,18 +171,14 @@ let retired () =
 
 let[@inline] self_state () = Lwt_dls.get domain_state
 
-(* For what needs a notification, which fails once the channel is retired. *)
 let[@inline] live_state () =
   let state = Lwt_dls.get domain_state in
   if state.retired then retired () else state
 
 let[@inline] self_channel () = (live_state ()).chan
 
-(* For [Lwt_main], before it registers the drain of exit hooks; see
-   [domain_state]. *)
+(* For [Lwt_main]; see [domain_state]. *)
 let ensure_channel () = ignore (Lwt_dls.get domain_state)
-
-(* For [Lwt_preemptive], which then runs detached functions directly. *)
 let notification_channel_closed () = (self_state ()).retired
 
 (* +-----------------------------------------------------------------+
@@ -283,15 +245,12 @@ type notifiers = {map : notifier Notifiers.t; last : int}
 
 let notifiers = Atomic.make {map = Notifiers.empty; last = 0x7FFFFFFF - 1000}
 
-(* The id carries the index of the calling domain's channel, so the handler
-   runs on the domain that created the notification, whichever domain sends
-   it. So [last] is only the local part of the last id, and is process-wide.
-   The C side masks it to the bits that index and generation leave, and the
-   table detects collisions: an id still registered is skipped.
+(* An id is made of the channel's index and generation, and a local part.
+   [last] is the last local part handed out, on any loop. The local part wraps
+   around, so the next id may still be in use, in which case it is skipped.
 
-   A loop has [local_count] local parts. Once they are all taken, creating one
-   more fails, rather than search for ever. On a 32-bit platform, that is 32768
-   notifications alive on one loop. *)
+   There are [local_count] local parts, 2^47 where OCaml ints have 63 bits, but
+   only 32768 where they have 31. *)
 let local_count = notification_local_count ()
 
 let rec find_free_local map chan local tries =
@@ -310,6 +269,7 @@ let make_notification ?(once = false) f =
   let notifier = {notify_once = once; notify_handler = f} in
   let rec add () =
     let t = Atomic.get notifiers in
+    (* Searches [t] for a free id; [add] starts again if [t] is stale. *)
     let local = find_free_local t.map chan (t.last + 1) local_count in
     let id = encode_notification chan local in
     let t' = {map = Notifiers.add id notifier t.map; last = local} in
@@ -419,7 +379,6 @@ external check_job : 'a job -> int -> bool = "lwt_unix_check_job" "noalloc"
    when it finishes. *)
 [@@ocaml.warning "-3"]
 
-(* Each of these acts on the calling loop's jobs. *)
 let abort_jobs exn = abort_jobs_aux (self_state ()).jobs exn
 let cancel_jobs () = abort_jobs_aux (self_state ()).jobs Lwt.Canceled
 
@@ -428,8 +387,8 @@ let wait_for_jobs () =
     (Lwt_sequence.fold_l (fun (w, _) l -> w :: l) (self_state ()).jobs [])
 
 let run_job_aux async_method job result =
-  (* Checked before the job starts, since its completion needs a
-     notification. *)
+  (* Check that the channel is live before starting the job, since the job's
+     completion is notified through it. *)
   let state = live_state () in
   (* Starts the job. *)
   if start_job job async_method
@@ -440,7 +399,6 @@ let run_job_aux async_method job result =
   else begin
     (* Thread for the job. *)
     let waiter, wakener = Lwt.wait () in
-    (* Add the job to this loop's sequence. *)
     let node =
       Lwt_sequence.add_l
         ( (waiter >>= fun _ -> Lwt.return_unit)
@@ -489,8 +447,7 @@ let self_result job =
 
 let run_job ?async_method job =
   let async_method = choose_async_method async_method in
-  (* Once the channel is retired, a completion can no longer be notified, so
-     the job runs synchronously. *)
+  (* Once the channel is retired, a completion cannot be notified. *)
   if async_method = Async_none || (self_state ()).retired
   then
     try Lwt.return (run_job_sync job)
@@ -523,11 +480,8 @@ type file_descr =
        its hooks run there. Checked in [check_descriptor], which every
        operation calls. *)
   ; shared : bool
-    (* Set for [stdin], [stdout] and [stderr], which every loop needs. They are
-       blocking, so another domain does not wait for them to be ready: reads
-       and writes are jobs of that domain, and the other operations run at
-       once, as they would without Lwt. Only the domain that initialized
-       Lwt_unix closes or aborts them. *)
+    (* For [stdin], [stdout] and [stderr], which every domain can use. Only the
+       owner waits for them through its engine (see [register_action]). *)
   }
 
 external is_socket : Unix.file_descr -> bool = "lwt_unix_is_socket" "noalloc"
@@ -584,8 +538,8 @@ let mk_ch ?blocking ?(set_flags = true) fd =
 (* The operations that force [ch.blocking] before reaching [check_descriptor]
    call this first: on another domain, forcing [ch.blocking] could run
    [guess_blocking] there, and the lazy value would keep the result for the
-   domain that owns the descriptor. A shared standard descriptor passes: its
-   mode is blocking, and known from the start. *)
+   domain that owns the descriptor. Shared descriptors pass: their mode is
+   known from the start. *)
 let[@inline] check_descriptor_owner ch =
   if (ch.owner :> int) <> (Lwt_dls.self_token () :> int) && not ch.shared
   then raise Lwt.Domain_crossing
@@ -601,16 +555,13 @@ let state ch = ch.state
 let blocking ch = check_descriptor ch; Lazy.force ch.blocking
 
 let set_blocking ?(set_flags = true) ch blocking =
-  (* Strictly the owner: the mode of a shared standard descriptor applies to
-     the whole process, so only the domain that initialized Lwt_unix may change
-     it. *)
+  (* Only the owner, even for a shared descriptor, since its mode applies to
+     every domain. *)
   check_owner ch.owner;
   check_descriptor ch;
   ch.set_flags <- set_flags;
   let blocking = is_blocking ~blocking ~set_flags ch.fd in
-  (* On a shared descriptor, forced before it is stored: another domain may
-     read [ch.blocking] at any time, and a lazy value forced by two domains at
-     once fails. *)
+  (* Forcing a lazy value from two domains at once fails. *)
   if ch.shared then ignore (Lazy.force blocking);
   ch.blocking <- blocking
 
@@ -665,9 +616,8 @@ let abort ch e =
 let unix_file_descr ch = ch.fd
 let of_unix_file_descr = mk_ch
 
-(* Shared by every domain (see [shared]). Their blocking mode is settled here,
-   once, by forcing it, since a lazy value forced by two domains at once
-   fails. *)
+(* Forcing a lazy value from two domains at once fails, so the mode is forced
+   here. *)
 let standard fd =
   let ch = {(mk_ch ~set_flags:false ~blocking:true fd) with shared = true} in
   ignore (Lazy.force ch.blocking);
@@ -770,12 +720,9 @@ let rec retry_syscall node event ch wakener action =
 let dummy = Lwt_sequence.add_r ignore (Lwt_sequence.create ())
 
 let register_action event ch action =
-  (* Another domain gets here only with a shared standard descriptor, since
-     any other descriptor fails [check_descriptor]. This happens when the
-     domain that initialized Lwt_unix made the descriptor non-blocking, or when
-     a call has to be retried, such as an [accept] with no connection yet.
-     Waiting would change the shared record and register an event that the
-     owner's loop runs. Only the owner can wait for it. *)
+  (* Another domain gets here only with a shared descriptor, when the owner
+     made it non-blocking or when the call must be retried. It cannot wait,
+     since the event would be registered in the owner's engine. *)
   if ch.owner <> Lwt_dls.self_token () then raise Lwt.Domain_crossing;
   let waiter, wakener = Lwt.task () in
   match event with
@@ -803,8 +750,8 @@ let rec wrap_syscall event ch action =
   check_descriptor ch;
   Lazy.force ch.blocking >>= fun blocking ->
   try
-    (* On a domain other than its owner, a shared standard descriptor is not
-       waited for: that would register an event in the owner's engine. *)
+    (* On another domain, a shared descriptor is not waited for (see
+       [register_action]). *)
     if
       (not blocking)
       || (event = Read && unix_readable ch.fd)
@@ -814,9 +761,8 @@ let rec wrap_syscall event ch action =
     else register_action event ch action
   with
   | Unix.Unix_error (Unix.EINTR, _, _) when ch.owner <> Lwt_dls.self_token () ->
-      (* Interrupted by a signal, on a domain other than the owner, which
-         cannot wait for the descriptor (see [register_action]): nothing
-         happened, so try again. *)
+      (* This domain cannot wait for the descriptor (see [register_action]), so
+         it retries the call. *)
       wrap_syscall event ch action
   | Retry
   | Unix.Unix_error ((Unix.EAGAIN | Unix.EWOULDBLOCK | Unix.EINTR), _, _)
@@ -878,9 +824,7 @@ type bigarray =
 let wait_read ch =
   Lwt.catch
     (fun () ->
-       (* A shared standard descriptor on a domain other than its owner: no
-          event in the owner's engine. The job that follows waits in its worker
-          thread. *)
+       (* On another domain, the job that follows does the waiting. *)
        if readable ch || ch.owner <> Lwt_dls.self_token ()
        then Lwt.return_unit
        else register_action Read ch ignore)
@@ -1554,15 +1498,13 @@ let dup ?cloexec ch =
   ; event_writable = None
   ; hooks_readable = Lwt_sequence.create ()
   ; hooks_writable = Lwt_sequence.create ()
-  ; (* We own [ch], or it is a shared standard descriptor: the duplicate is
-       ours. *)
-    owner = Lwt_dls.self_token ()
+  ; owner = Lwt_dls.self_token ()
   ; shared = false }
 
 let dup2 ?cloexec ch1 ch2 =
   check_descriptor ch1;
-  (* Strictly the owner of [ch2], as for [set_blocking]: redirecting a shared
-     standard descriptor changes it for every domain. *)
+  (* Only the owner, even for a shared descriptor, since redirecting it affects
+     every domain. *)
   check_owner ch2.owner;
   Unix.dup2 ?cloexec ch1.fd ch2.fd;
   ch2.set_flags <- ch1.set_flags;
@@ -1574,11 +1516,8 @@ let dup2 ?cloexec ch1 ch2 =
           | blocking -> Lazy.force (is_blocking ~blocking ch2.fd) )
     else ch1.blocking
   in
-  (* The mode of a shared standard descriptor is settled at once, on this
-     domain, before it is stored: another domain may read [ch2.blocking] at any
-     time, and a lazy value forced by two domains at once fails. [is_blocking]
-     guesses the mode with a job, which would still be pending, so the guess
-     runs here, synchronously. *)
+  (* For a shared descriptor, the mode is computed now, as in [set_blocking].
+     Guessing it takes a job, which must then run synchronously. *)
   let blocking =
     if not ch2.shared
     then blocking
@@ -2538,14 +2477,14 @@ type pending_batch = {ids : int array; mutable next : int}
    that if a handler raises (including a runtime exception) or calls [exit]
    (which runs [Lwt_main] exit hooks in the loop), the notifications behind it
    are not lost and stay ahead of notifications sent afterwards. Every batch in
-   the queue has [next < Array.length ids]. Creating the queue does not create
+   the queue has [next < Array.length ids]. Reading the queue does not create
    the channel. *)
 let pending_slot : pending_batch Queue.t Lwt_dls.t =
   Lwt_dls.new_key Queue.create
 
 (* Per domain: a sentinel notification used only to make this loop's channel
-   readable again when its queue still has unhandled notifications. Created by
-   the first drain, so before anything is queued. *)
+   readable again when its queue still has unhandled notifications. The first
+   drain creates it, so it exists before anything is queued. *)
 let wakeup_slot : notification Lwt_dls.t =
   Lwt_dls.new_key (fun () -> make_notification ignore)
 
@@ -2563,8 +2502,6 @@ let rec drain_pending_batches batches =
       call_notification id;
       drain_pending_batches batches
 
-(* Sets the forward reference declared at the top: from here on, a channel's
-   event drains that channel. It runs on the domain that owns the channel. *)
 let () =
   drain_notifications :=
     fun chan ->
@@ -2599,15 +2536,12 @@ external handle_signal : int -> unit = "lwt_unix_handle_signal"
 let set_signal signum notification =
   set_signal signum notification (Lwt_engine.forwards_signal signum)
 
-(* Reports on the calling loop's subscriptions. *)
 let signal_count () =
   Signal_map.fold
     (fun _signum (_notification, actions) len ->
        len + Lwt_sequence.length actions)
     (self_state ()).signals 0
 
-(* Subscribes this loop to the signal, if it is not already, and adds the
-   handler. The C side wakes every subscribed loop. *)
 let on_signal_full signum handler =
   let state = self_state () in
   let id = ref None in
@@ -2645,8 +2579,6 @@ let disable_signal_handler id =
   match !id with
   | None -> ()
   | Some sh -> (
-      (* From its own loop only: the handler list and the subscription belong to
-         that loop. *)
       check_owner sh.sh_owner;
       let state = self_state () in
       id := None;
@@ -2663,8 +2595,6 @@ let disable_signal_handler id =
             stop_notification notification
           end)
 
-(* Sets the forward reference declared at the top: when a domain exits, it
-   drops its own subscriptions, since only that domain may touch them. *)
 let () =
   drop_signal_subscriptions :=
     fun () ->
@@ -2674,9 +2604,8 @@ let () =
         state.signals;
       state.signals <- Signal_map.empty
 
-(* Subscribing again would not reinstall the handler: only the first
-   subscription installs it. The C side counted the subscriptions that need it,
-   so it knows whether any does. *)
+(* Subscribing again would not reinstall the handler, since only the first
+   subscription installs it. *)
 let reinstall_signal_handler signum =
   if Signal_map.mem signum (self_state ()).signals then reinstall_signal signum
 
@@ -2688,8 +2617,8 @@ external reset_after_fork : unit -> unit = "lwt_unix_reset_after_fork"
 
 (* TODO: replace fork with something thread+domain safe *)
 let fork () =
-  (* The runtime refuses [Unix.fork] once any domain has been spawned, even
-     after it has been joined, so [fork] needs no domain check of its own. *)
+  (* No domain check is needed, since the runtime refuses [Unix.fork] once any
+     domain has been spawned. *)
   match Unix.fork () with
   | 0 ->
       (* Let the engine handle the fork *)
@@ -2698,21 +2627,16 @@ let fork () =
       reset_after_fork ();
       (* Drop any notifications left from the parent's current batch. *)
       Queue.clear (Lwt_dls.get pending_slot);
-      (* Reset this domain's notification channel: the inherited descriptors
-         are the parent's, and so are the notifications still pending in it.
-         The channel keeps its slot and generation, so that the ids made before
-         the fork still name it. [fork] runs with a single domain, so there is
-         no other channel. *)
+      (* New descriptors for the channel, which keeps its index and generation,
+         so that the ids made before the fork remain valid. *)
       let old = Lwt_dls.get domain_state in
       Lwt_engine.stop_event old.event;
       let fd = reset_notification_channel old.chan in
       let event =
         Lwt_engine.on_readable fd (fun _ -> !drain_notifications old.chan)
       in
-      (* The child keeps the parent's job sequence, which the lines below
-         empty and cancel, so its count starts again at zero. The closures of
-         those jobs still refer to the old record, so a job that completes
-         after all does not count down in the new one. *)
+      (* A new record, so that the closures of the jobs cancelled below do not
+         update the new count. *)
       Lwt_dls.set domain_state {old with event; job_count = 0};
       (* Collect all pending jobs. *)
       let jobs = (self_state ()).jobs in
@@ -2748,11 +2672,9 @@ let do_wait4 flags pid =
     pid, status, {ru_utime = 0.0; ru_stime = 0.0}
   else stub_wait4 flags pid
 
-(* Reports on the calling loop's waits. *)
 let wait_count () = Lwt_sequence.length (self_state ()).wait_children
 
-(* Reaps the children this loop is waiting for, on SIGCHLD. Two loops waiting
-   for any child race for whichever exits. *)
+(* Two loops waiting for any child race for whichever exits. *)
 let sigchld_handler () =
   let wait_children = (self_state ()).wait_children in
   Lwt_sequence.iter_node_l
@@ -2769,12 +2691,8 @@ let sigchld_handler () =
     end
     wait_children
 
-(* Per loop: each loop that waits for a child subscribes for itself. Called by
-   [Lwt_main.run] on every domain, and does nothing the second time on the same
-   domain. *)
-(* Does nothing once the channel is retired, as no signal reaches the loop any
-   more: [Lwt_main.run] calls this, and must still work in a late
-   [Domain.at_exit] callback. Waiting for a child then fails instead. *)
+(* Subscribes each loop separately. Does nothing after the channel is retired,
+   so that [Lwt_main.run] still works in a late [Domain.at_exit] callback. *)
 let install_sigchld_handler () =
   let state = self_state () in
   if not (state.sigchld_installed || state.retired)

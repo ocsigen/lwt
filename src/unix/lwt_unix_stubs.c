@@ -613,8 +613,8 @@ static lwt_unix_mutex signal_table_mutex;
 void initialize_threading(void);
 
 /* Builds the mutexes and the condition that have no static initializer
-   (Windows). OCaml calls
-   this once, at module initialization, before any other domain exists. */
+   (Windows). OCaml calls this once, at module initialization: code that uses
+   Lwt_unix, on any domain, can only run after that. */
 CAMLprim value lwt_unix_init_notifications(value unit) {
 #if !defined(LWT_NOTIFICATION_MUTEX_IS_STATIC)
   lwt_unix_mutex_init(&notification_channels_mutex);
