@@ -146,7 +146,7 @@ let notif_slot : notif Lwt_dls.t =
       try Lwt_engine.on_readable fd (fun _ -> !drain_notifications chan)
       with exn ->
         free_notification_channel chan;
-        raise exn
+        Lwt.reraise exn
     in
     let notif =
       { chan
