@@ -934,10 +934,27 @@ CAMLprim value lwt_unix_encode_notification(value val_index, value val_local) {
                   local);
 }
 
-/* The index of the channel an id names. The OCaml side uses it to purge a
-   retired channel's entries from its table. */
+/* The index of the channel an id names. The tests use it. */
 CAMLprim value lwt_unix_notification_channel_index(value val_id) {
   return Val_int(LWT_NOTIFICATION_INDEX(Long_val(val_id)));
+}
+
+/* The first and last ids a channel can hand out, whatever the generation. The
+   index is in the high bits, so these ids form one range, which the OCaml side
+   removes from its table when the channel is retired. */
+CAMLprim value lwt_unix_notification_channel_ids(value val_index) {
+  CAMLparam1(val_index);
+  CAMLlocal1(result);
+  uintnat first = ((uintnat)Int_val(val_index))
+                  << (LWT_NOTIFICATION_LOCAL_BITS + LWT_NOTIFICATION_GEN_BITS);
+  uintnat last =
+      first | ((((uintnat)1)
+                << (LWT_NOTIFICATION_LOCAL_BITS + LWT_NOTIFICATION_GEN_BITS)) -
+               1);
+  result = caml_alloc_tuple(2);
+  Store_field(result, 0, Val_long((intnat)first));
+  Store_field(result, 1, Val_long((intnat)last));
+  CAMLreturn(result);
 }
 
 /* How many local parts an id can have, so that make_notification knows when
