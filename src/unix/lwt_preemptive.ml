@@ -27,11 +27,10 @@ module Lwt_dls = Lwt_dls
 (* Settings shared by every loop and applied per loop. They are read and
    written from any domain, hence atomics. *)
 
-(* Minimum number of preemptive threads, per loop: *)
-let min_threads = Atomic.make 0
-
-(* Maximum number of preemptive threads, per loop: *)
-let max_threads = Atomic.make 0
+(* The minimum and maximum numbers of preemptive threads, per loop. One atomic
+   for both, so that a reader never sees a minimum above the maximum. *)
+let bounds = Atomic.make (0, 0)
+let max_threads () = snd (Atomic.get bounds)
 
 (* Size of the waiting queue: *)
 let max_thread_queued = Atomic.make 1000
@@ -159,7 +158,7 @@ and worker_task pool worker id task =
   task ();
   (* If there is too much threads, exit. This can happen if the user
      decreased the maximum: *)
-  if pool.count > Atomic.get max_threads then Atomic.set worker.reuse false;
+  if pool.count > max_threads () then Atomic.set worker.reuse false;
   (* Tell the loop that submitted this task that the work is done. The id names
      that loop's notification channel. *)
   Lwt_unix.send_notification id;
@@ -186,7 +185,7 @@ let add_worker pool worker =
 let get_worker pool =
   if not (Queue.is_empty pool.free)
   then Lwt.return (Queue.take pool.free)
-  else if pool.count < Atomic.get max_threads
+  else if pool.count < max_threads ()
   then Lwt.return (make_worker pool)
   else (Lwt.add_task_r [@ocaml.warning "-3"]) pool.waiters
 
@@ -223,22 +222,23 @@ let () = shutdown_pool := shutdown
    | Initialisation, and dynamic parameters reset                    |
    +-----------------------------------------------------------------+ *)
 
-let get_bounds () = Atomic.get min_threads, Atomic.get max_threads
+let get_bounds () = Atomic.get bounds
+
+(* Launch new workers, but not after [shutdown], since nothing would end
+   them: *)
+let launch_workers min =
+  let pool = self_pool () in
+  if not (Atomic.get pool.stopping)
+  then
+    for _i = 1 to min - pool.count do
+      add_worker pool (make_worker pool)
+    done
 
 (* The bounds are process-wide; the workers they launch are this loop's. *)
 let set_bounds (min, max) =
   if min < 0 || max < min then invalid_arg "Lwt_preemptive.set_bounds";
-  let pool = self_pool () in
-  let diff = min - pool.count in
-  Atomic.set min_threads min;
-  Atomic.set max_threads max;
-  (* Launch new workers, but not after [shutdown], since nothing would end
-     them: *)
-  if not (Atomic.get pool.stopping)
-  then
-    for _i = 1 to diff do
-      add_worker pool (make_worker pool)
-    done
+  Atomic.set bounds (min, max);
+  launch_workers min
 
 (* Whether the bounds have been set, per loop: a domain arriving later must
    still get its own minimum of workers. *)
@@ -254,9 +254,10 @@ let simple_init () =
   then begin
     flag := true;
     (* Only take the default bounds if nobody has set any. *)
-    if Atomic.get max_threads = 0
-    then set_bounds (0, 4)
-    else set_bounds (Atomic.get min_threads, Atomic.get max_threads)
+    let current = Atomic.get bounds in
+    if snd current = 0
+    then ignore (Atomic.compare_and_set bounds current (0, 4));
+    launch_workers (fst (Atomic.get bounds))
   end
 
 (* All three report on the calling loop's pool. *)
