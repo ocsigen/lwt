@@ -132,6 +132,11 @@ type notif =
   ; mutable retired : bool
     (* Set once the channel is retired at domain exit; see [notif_slot]. *) }
 
+let rec abort_jobs_aux jobs exn =
+  match Lwt_sequence.take_opt_l jobs with
+  | Some (_, f) -> f exn; abort_jobs_aux jobs exn
+  | None -> ()
+
 let notif_slot : notif Lwt_dls.t =
   Lwt_dls.new_key (fun () ->
     let fd, chan = new_notification_channel () in
@@ -177,14 +182,8 @@ let notif_slot : notif Lwt_dls.t =
         (* Fail the jobs still in flight: their completions would come through
            this channel, and nothing would handle them. A later callback that
            waits for one gets the exception, rather than waiting for ever. *)
-        let rec abort () =
-          match Lwt_sequence.take_opt_l notif.jobs with
-          | Some (_, f) ->
-              f (Failure "Lwt_unix: the domain exited while the job ran");
-              abort ()
-          | None -> ()
-        in
-        abort ();
+        abort_jobs_aux notif.jobs
+          (Failure "Lwt_unix: the domain exited while the job ran");
         notif.job_count <- 0;
         (* Unsubscribe, or the process-wide handler would stay installed for
            nobody, and swallow the signal. *)
@@ -416,11 +415,6 @@ external check_job : 'a job -> int -> bool = "lwt_unix_check_job" "noalloc"
 [@@ocaml.warning "-3"]
 
 (* Each of these acts on the calling loop's jobs. *)
-let rec abort_jobs_aux jobs exn =
-  match Lwt_sequence.take_opt_l jobs with
-  | Some (_, f) -> f exn; abort_jobs_aux jobs exn
-  | None -> ()
-
 let abort_jobs exn = abort_jobs_aux (self_notif ()).jobs exn
 let cancel_jobs () = abort_jobs_aux (self_notif ()).jobs Lwt.Canceled
 
