@@ -120,6 +120,23 @@ let suite =
                  |> Printf.eprintf "auto-flush atomic: !sent = %s";
                Lwt.return test_result)
           oc)
+    ; test "close refuses the channel of atomic" (fun () ->
+        (* [Lwt_io.null] is a per-domain channel, the other one is not. *)
+        let refuses oc =
+          Lwt_io.atomic
+            (fun tmp ->
+               Lwt.catch
+                 (fun () -> Lwt_io.close tmp >|= fun () -> false)
+                 (function
+                   | Failure _ -> Lwt.return_true | exn -> Lwt.reraise exn))
+            oc
+          >>= fun refused ->
+          Lwt_io.write oc "still open" >|= fun () -> refused
+        in
+        refuses Lwt_io.null >>= fun on_null ->
+        refuses
+          (Lwt_io.make ~mode:Lwt_io.output (fun _ _ len -> Lwt.return len))
+        >|= fun on_plain -> on_null && on_plain)
     ; (* Without the corresponding bugfix, which is to handle ENOTCONN from
          Lwt_unix.shutdown, this test raises an exception from the handler's
          calls to close. *)
