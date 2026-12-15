@@ -495,28 +495,32 @@ CAMLprim value lwt_unix_socketpair_stub(value cloexec, value domain, value type,
    | Notifications                                                   |
    +-----------------------------------------------------------------+ */
 
-/* +-----------------------------------------------------------------+
-   | Notification channels                                           |
-   +-----------------------------------------------------------------+ */
+/* Notifications wake up an Lwt loop from another thread, such as a worker
+   thread that has finished a job, or from a signal handler.
 
-/* One channel per Lwt loop, holding the mode, the descriptors, the send and
-   receive functions, the mutex and the buffer.
+   Each loop has a notification channel. A channel holds a buffer of pending
+   notification ids, protected by a mutex, and a descriptor that becomes
+   readable when the buffer is not empty: an eventfd, a pipe, or a pair of
+   sockets on Windows. The loop watches the descriptor, and then takes the ids
+   from the buffer.
 
-   The notification id encodes the channel's index, since notifications are
-   sent from pool threads without the runtime lock and from signal handlers,
-   which cannot tell which domain they are on. The table has a fixed size: a
-   new loop takes the first free slot, so the slots of retired channels are
-   reused. A generation goes with the index, so that an id of a loop that has
-   gone is dropped. */
+   The channels are in a table of fixed size, [notification_channels], and a
+   channel is designated by its index in this table. When a loop exits, its
+   channel becomes free, and a loop that starts later takes it. The generation
+   of a channel is incremented each time the channel is reused.
+
+   A notification id is made of three parts: the index of the channel of the
+   loop that created it, the generation of this channel at that time, and a
+   local part, which the OCaml side chooses to tell apart the notifications of
+   one loop. A sender only has the id, so the id must say which channel to
+   write to. The generation lets us drop the ids of a loop that has exited. */
 
 /* Must fit in LWT_NOTIFICATION_INDEX_BITS below. */
 #define LWT_NOTIFICATION_CHANNELS 256
 
-/* The layout of an id, derived from the word size. An OCaml int has one bit
-   fewer than the word. Index and generation have 8 bits each, and the local
-   counter takes the rest: 47 bits on a 64-bit platform, 15 on a 32-bit one,
-   which still allows 32768 notifications alive at once on each loop. Beyond
-   that, make_notification fails. */
+/* The layout of an id, from the most significant bits: the index (8 bits), the
+   generation (8 bits), and the local part, which takes the remaining bits of
+   an OCaml int: 47 bits on a 64-bit platform, 15 on a 32-bit one. */
 #define LWT_NOTIFICATION_ID_BITS ((int)(sizeof(intnat) * 8 - 1))
 #define LWT_NOTIFICATION_INDEX_BITS 8
 #define LWT_NOTIFICATION_GEN_BITS 8
@@ -575,10 +579,11 @@ struct notification_channel {
   int fds[2];  /* pipe */
 #endif
 
-  /* Bumped each time this slot is reused, so a stale id is recognizable. */
+  /* Incremented each time a new loop takes the channel, so that the ids made
+     for an earlier loop are recognized. */
   unsigned generation;
 
-  /* 0 when the slot is free. */
+  /* 0 when no loop uses the channel. */
   int in_use;
 
   /* Signals that arrived while the buffer was full, each with the id it was
@@ -593,7 +598,7 @@ struct notification_channel {
 static struct notification_channel
     *notification_channels[LWT_NOTIFICATION_CHANNELS];
 
-/* Guards allocation and release of slots, never the send path. Initialized
+/* Guards taking and freeing channels, never the send path. Initialized
    statically where the platform allows it, so that two domains creating their
    loop at once cannot find it half built. */
 #if defined(HAVE_PTHREAD)
@@ -624,10 +629,10 @@ CAMLprim value lwt_unix_init_notifications(value unit) {
   return Val_unit;
 }
 
-/* The channel an id names, or NULL if it names none any more: an index out of
-   range, a freed slot, or a generation that has moved on. It runs in signal
-   handlers, so it reads the slot without the mutex, and the loop that owns the
-   channel may write the slot meanwhile. So the slot pointer, [in_use] and
+/* The channel an id names, or NULL if it names none any more: the table entry
+   was never used, the channel is free, or its generation has changed. This
+   runs in signal handlers, so it reads the table without the mutex, while the
+   loop that owns the channel may update it. So the table entry, [in_use] and
    [generation] are published with release stores and read with acquire
    loads. */
 #if defined(__GNUC__) || defined(__clang__)
@@ -650,7 +655,7 @@ static struct notification_channel *channel_of_id(intnat id) {
 
 /* Whether [chan] still is the channel that [id] names. Called with the
    channel's mutex held: while the mutex was released, the loop may have
-   retired the channel, and another loop may have taken its slot. */
+   retired the channel, and another loop may have taken it. */
 static int channel_names(struct notification_channel *chan, intnat id) {
   return LWT_LOAD_ACQUIRE(&chan->in_use) != 0 &&
          LWT_LOAD_ACQUIRE(&chan->generation) == LWT_NOTIFICATION_GEN(id);
@@ -826,9 +831,9 @@ CAMLprim value lwt_unix_notification_buffer_size(value id) {
 }
 
 /* How many notifications wait in the channel at the index of [id], whatever
-   the generation of [id], or -1 if that slot is free. For the tests:
+   the generation of [id], or -1 if that channel is free. For the tests:
    domain_notifications checks with it that an id of a departed loop is not
-   queued for the next owner of its slot. Read without the mutex, which is
+   queued for the next loop that takes its channel. Read without the mutex, which is
    enough for that test, where no other thread writes to the channel. */
 value lwt_unix_notification_pending(value id) {
   struct notification_channel *chan = LWT_LOAD_ACQUIRE(
@@ -1130,8 +1135,8 @@ CAMLprim value lwt_unix_new_notification_channel(value unit) {
 
   chan = notification_channels[found];
   if (chan == NULL) {
-    /* A slot used for the first time: allocate, and let the buffer live as long
-       as the process. Reusing the slot later reuses the buffer too. */
+    /* A table entry used for the first time: allocate the channel. It lives as
+       long as the process, and later loops reuse it, with its buffer. */
     chan = (struct notification_channel *)lwt_unix_malloc(
         sizeof(struct notification_channel));
     memset((void *)chan, 0, sizeof(struct notification_channel));
@@ -1142,14 +1147,13 @@ CAMLprim value lwt_unix_new_notification_channel(value unit) {
     chan->generation = 0;
     chan->index = 0;
     channel_adopt_transport(chan, &transport);
-    /* The slot pointer is published last: [channel_of_id] reads this slot
-       without the mutex, so nothing may name the channel before it is
-       complete. */
+    /* The table entry is published last: [channel_of_id] reads it without the
+       mutex, so nothing may name the channel before it is complete. */
     LWT_STORE_RELEASE(&chan->in_use, 1);
     LWT_STORE_RELEASE(&notification_channels[found], chan);
   } else {
-    /* A slot used before: a new generation, so that the ids of its
-       previous owner stop naming it. Under the channel's mutex, with signals
+    /* A channel used before: a new generation, so that the ids of the previous
+       loop stop naming it. Under the channel's mutex, with signals
        masked, so that a late sender sees the old state or the new one. */
 #if !defined(LWT_ON_WINDOWS)
     sigset_t new_mask, old_mask;
@@ -1176,8 +1180,8 @@ CAMLprim value lwt_unix_new_notification_channel(value unit) {
   CAMLreturn(result);
 }
 
-/* Retires the calling loop's channel: its descriptors are closed and its slot
-   becomes free. Ids that named it are dropped from then on. */
+/* Retires the calling loop's channel: its descriptors are closed, and it
+   becomes free for a later loop. Ids that named it are dropped from then on. */
 CAMLprim value lwt_unix_free_notification_channel(value val_index) {
   int i = Int_val(val_index);
   struct notification_channel *chan;
@@ -1208,7 +1212,7 @@ CAMLprim value lwt_unix_free_notification_channel(value val_index) {
 }
 
 /* For the child of a fork: the inherited transport is the parent's, so it is
-   replaced. The channel keeps its slot and generation, so that every id made
+   replaced. The channel keeps its index and generation, so that every id made
    before the fork still names it. The notifications still pending in its
    buffer are the parent's, and are dropped, as are the signals the handler
    could not buffer: a signal was sent to the parent, and the child cancels the
@@ -1409,7 +1413,7 @@ static BOOL WINAPI handle_break(DWORD event) {
 CAMLprim value lwt_unix_set_signal(value val_signum, value val_notification, value val_forwarded) {
   int signum = caml_convert_signal_number(Int_val(val_signum));
   intnat notification = Long_val(val_notification);
-  int slot;
+  int index;
   int error = 0;
   const char *name = NULL;
 
@@ -1418,20 +1422,20 @@ CAMLprim value lwt_unix_set_signal(value val_signum, value val_notification, val
 
   /* The id names the subscribing loop's channel, so it also says where to
      record the subscription. */
-  slot = LWT_NOTIFICATION_INDEX(notification);
+  index = LWT_NOTIFICATION_INDEX(notification);
   lwt_unix_mutex_lock(&signal_table_mutex);
-  LWT_STORE_RELEASE(&signal_notifications[signum][slot], notification);
+  LWT_STORE_RELEASE(&signal_notifications[signum][index], notification);
 
   /* Only the first subscription that needs the process-wide handler installs
      it. A later one must neither reinstall it nor be told it failed. */
-  if (!Bool_val(val_forwarded) && !signal_counted[signum][slot]) {
+  if (!Bool_val(val_forwarded) && !signal_counted[signum][index]) {
     if (signal_handler_users[signum] == 0)
       error = install_process_handler(signum, &name);
     if (error == 0) {
       signal_handler_users[signum]++;
-      signal_counted[signum][slot] = 1;
+      signal_counted[signum][index] = 1;
     } else
-      LWT_STORE_RELEASE(&signal_notifications[signum][slot], 0);
+      LWT_STORE_RELEASE(&signal_notifications[signum][index], 0);
   }
   lwt_unix_mutex_unlock(&signal_table_mutex);
 
@@ -1445,12 +1449,12 @@ CAMLprim value lwt_unix_remove_signal(value val_signum, value val_notification) 
   /* The signal number is valid here since it was when we did the
      set_signal. */
   int signum = caml_convert_signal_number(Int_val(val_signum));
-  int slot = LWT_NOTIFICATION_INDEX(Long_val(val_notification));
+  int index = LWT_NOTIFICATION_INDEX(Long_val(val_notification));
 
   lwt_unix_mutex_lock(&signal_table_mutex);
-  LWT_STORE_RELEASE(&signal_notifications[signum][slot], 0);
-  if (signal_counted[signum][slot]) {
-    signal_counted[signum][slot] = 0;
+  LWT_STORE_RELEASE(&signal_notifications[signum][index], 0);
+  if (signal_counted[signum][index]) {
+    signal_counted[signum][index] = 0;
     if (--signal_handler_users[signum] == 0) uninstall_process_handler(signum);
   }
   lwt_unix_mutex_unlock(&signal_table_mutex);

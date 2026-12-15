@@ -113,8 +113,8 @@ let () =
   check "no handler ran on another domain than its own"
     (Atomic.get wrong_domain = 0);
   (* A departed loop's notifications go with it: the handler below must never
-     run, even once its slot has been reused 256 times (the generation has 8
-     bits). *)
+     run, even once its channel has been reused 256 times (the generation has
+     8 bits). *)
   let ran_on = Atomic.make (-1) in
   let stale =
     Domain.join
@@ -138,7 +138,7 @@ let () =
   done;
   Lwt_unix.send_notification stale;
   Domain.join victim;
-  check "a departed loop's handler never runs again, slot reused 256 times"
+  check "a departed loop's handler never runs again, channel reused 256 times"
     (Atomic.get ran_on = -1);
   (* And the table does not grow with the domains that came and went. Measured
      after a warm-up, which takes what is allocated once per process. *)
@@ -164,7 +164,7 @@ let () =
   check "the table of notifiers does not grow with departed loops"
     (w1 - w0 < rounds * 8);
   (* An id of a departed loop is dropped by the C side, and not queued for the
-     next owner of its slot: the generation tells them apart. Only the C side
+     next loop that takes its channel: the generation tells them apart. Only the C side
      shows the difference, since the purge took the id out of the table. *)
   let gone =
     Domain.join (Domain.spawn (fun () -> Lwt_unix.make_notification ignore))
@@ -184,7 +184,7 @@ let () =
     | None -> Domain.cpu_relax (); wait ()
   in
   let id = wait () in
-  check "the next loop took the slot of the departed one"
+  check "the next loop took the channel of the departed one"
     (notification_channel_index id = notification_channel_index gone);
   let before = notification_pending id in
   Lwt_unix.send_notification gone;
@@ -194,8 +194,8 @@ let () =
   Domain.join owner;
   (* A [Domain.at_exit] callback registered before the loop's first use runs
      after the channel is retired. Creating a notification there fails, rather
-     than hand out an id that no loop drains, or that names the next owner of
-     the slot. *)
+     than hand out an id that no loop drains, or that names the channel of the
+     next loop. *)
   let late = Atomic.make "not run" in
   Domain.join
     (Domain.spawn (fun () ->
