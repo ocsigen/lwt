@@ -295,7 +295,8 @@ let rec purge chan =
   | Some (id, _) when id <= last ->
       let below, _, rest = Notifiers.split first t.map in
       let _, _, above = Notifiers.split last rest in
-      let map = Notifiers.union (fun _ n _ -> Some n) below above in
+      (* [below] and [above] have no key in common. *)
+      let map = Notifiers.union (fun _ _ _ -> assert false) below above in
       if not (Atomic.compare_and_set notifiers t {t with map}) then purge chan
   | _ -> ()
 
