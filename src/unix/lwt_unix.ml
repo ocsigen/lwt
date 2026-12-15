@@ -2480,18 +2480,18 @@ type pending_batch = {ids : int array; mutable next : int}
    are not lost and stay ahead of notifications sent afterwards. Every batch in
    the queue has [next < Array.length ids]. Reading the queue does not create
    the channel. *)
-let pending_slot : pending_batch Queue.t Lwt_dls.t =
+let pending_batches : pending_batch Queue.t Lwt_dls.t =
   Lwt_dls.new_key Queue.create
 
 (* Per domain: a sentinel notification used only to make this loop's channel
    readable again when its queue still has unhandled notifications. The first
    drain creates it, so it exists before anything is queued. *)
-let wakeup_slot : notification Lwt_dls.t =
+let wakeup_notification : notification Lwt_dls.t =
   Lwt_dls.new_key (fun () -> make_notification ignore)
 
 let wake_pending_notifications () =
-  if not (Queue.is_empty (Lwt_dls.get pending_slot))
-  then send_notification (Lwt_dls.get wakeup_slot)
+  if not (Queue.is_empty (Lwt_dls.get pending_batches))
+  then send_notification (Lwt_dls.get wakeup_notification)
 
 let rec drain_pending_batches batches =
   match Queue.peek_opt batches with
@@ -2514,8 +2514,8 @@ let () =
          [send_notification] runs before [Printexc.get_raw_backtrace] so an
          allocation failure on [Out_of_memory] cannot prevent waking the
          loop. *)
-      let batches = Lwt_dls.get pending_slot in
-      let wakeup = Lwt_dls.get wakeup_slot in
+      let batches = Lwt_dls.get pending_batches in
+      let wakeup = Lwt_dls.get wakeup_notification in
       let ids = recv_notifications chan in
       if Array.exists (fun id -> id <> wakeup) ids
       then Queue.add {ids; next = 0} batches;
@@ -2627,7 +2627,7 @@ let fork () =
       (* Reset threading. *)
       reset_after_fork ();
       (* Drop any notifications left from the parent's current batch. *)
-      Queue.clear (Lwt_dls.get pending_slot);
+      Queue.clear (Lwt_dls.get pending_batches);
       (* New descriptors for the channel, which keeps its index and generation,
          so that the ids made before the fork remain valid. *)
       let old = Lwt_dls.get domain_state in

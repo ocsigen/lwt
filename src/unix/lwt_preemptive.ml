@@ -117,7 +117,7 @@ type pool =
 
 let shutdown_pool : (pool -> unit) ref = ref (fun _ -> ())
 
-let pool_slot : pool Lwt_dls.t =
+let domain_pool : pool Lwt_dls.t =
   Lwt_dls.new_key (fun () ->
     let pool =
       { free = Queue.create ()
@@ -137,7 +137,7 @@ let pool_slot : pool Lwt_dls.t =
     then Lwt_dls.at_domain_exit (fun () -> !shutdown_pool pool);
     pool)
 
-let[@inline] self_pool () = Lwt_dls.get pool_slot
+let[@inline] self_pool () = Lwt_dls.get domain_pool
 
 (* Code executed by a worker: *)
 let rec worker_loop pool worker =
