@@ -422,7 +422,7 @@
  (modules loop_start_hook)
  (libraries lwt.unix))
 
-; Lwt_main.on_loop_thread, an internal function.
+; Lwt_main.running_on_same_thread_as_loop, an internal function.
 
 (test
  (name loop_thread)

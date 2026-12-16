@@ -52,15 +52,15 @@ let hooks : hooks Lwt_dls.t =
 type running =
   { mutable state : [`No | `From_somewhere | `From of string]
   ; mutex : Mutex.t
-  ; loop_thread : int Atomic.t
+  ; thread_id : int Atomic.t
     (* The id of the system thread inside [run], or -1 when no loop runs on this
        domain. Read without the mutex by other threads of the domain, hence the
-       atomic: see [on_loop_thread]. *)
+       atomic: see [running_on_same_thread_as_loop]. *)
   }
 
 let running : running Lwt_dls.t =
   Lwt_dls.new_key (fun () ->
-    {state = `No; mutex = Mutex.create (); loop_thread = Atomic.make (-1)})
+    {state = `No; mutex = Mutex.create (); thread_id = Atomic.make (-1)})
 
 let enter_iter_hooks () = (Lwt_dls.get hooks).enter_iter
 let leave_iter_hooks () = (Lwt_dls.get hooks).leave_iter
@@ -97,12 +97,12 @@ let finished () =
   let r = Lwt_dls.get running in
   Mutex.lock r.mutex;
   r.state <- `No;
-  Atomic.set r.loop_thread (-1);
+  Atomic.set r.thread_id (-1);
   Mutex.unlock r.mutex
 
 (* See the interface. *)
-let on_loop_thread () =
-  let t = Atomic.get (Lwt_dls.get running).loop_thread in
+let running_on_same_thread_as_loop () =
+  let t = Atomic.get (Lwt_dls.get running).thread_id in
   t < 0 || t = Thread.id (Thread.self ())
 
 (* Process-wide, unlike the hooks above: [Lwt_multicore] adds one when it is
@@ -123,7 +123,7 @@ let rec add_loop_start_hook f =
 let on_loop_start f =
   add_loop_start_hook f;
   let r = Lwt_dls.get running in
-  if Atomic.get r.loop_thread = Thread.id (Thread.self ()) then f ()
+  if Atomic.get r.thread_id = Thread.id (Thread.self ()) then f ()
 
 let run_loop_start_hooks () =
   List.iter (fun f -> f ()) (Atomic.get loop_start_hooks)
@@ -168,7 +168,7 @@ let run_with ~start_hooks p =
           `From_somewhere
         in
         r.state <- called_from;
-        Atomic.set r.loop_thread (Thread.id (Thread.self ()));
+        Atomic.set r.thread_id (Thread.id (Thread.self ()));
         None
   in
   Mutex.unlock r.mutex;

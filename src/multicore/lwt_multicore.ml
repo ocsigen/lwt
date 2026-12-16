@@ -387,7 +387,7 @@ let wake_with w ~resolve ~on_dead =
       (not (Atomic.get w.w_loop.retired))
       && w.w_loop.domain_id = (Domain.self () :> int)
       && w.w_thread = Thread.id (Thread.self ())
-      && (Lwt_main.on_loop_thread [@alert "-trespassing"]) ()
+      && (Lwt_main.running_on_same_thread_as_loop [@alert "-trespassing"]) ()
     then deliver ()
     else
       (* If the loop is retired before the wake-up runs, the resource had been
