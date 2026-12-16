@@ -160,6 +160,7 @@ let drain () =
   if not (Lwt_sequence.is_empty (exit_hooks ()))
   then begin
     Lwt.abandon_wakeups ();
+    (Lwt_unix.wake_pending_notifications [@alert "-trespassing"]) ();
     finished ();
     run (call_hooks ())
   end

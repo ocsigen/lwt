@@ -507,6 +507,21 @@ static long notification_count = 0;
 /* The index to the next available cell in the notification buffer. */
 static long notification_index = 0;
 
+#ifndef NSIG
+#define NSIG 64
+#endif
+
+/* Notifications id for each monitored signal. */
+static intnat signal_notifications[NSIG];
+
+/* Signals delivered while the buffer was full, which the signal handler may not
+   grow, with the notification id each was sent to: recv_notifications adds
+   these notifications. The id is the one of the signal's arrival, so that a
+   handler installed meanwhile does not receive it. Under
+   [notification_mutex]. */
+static int signal_overflow[NSIG];
+static intnat signal_overflow_id[NSIG];
+
 /* The mode currently used for notifications. */
 enum notification_mode {
   /* Not yet initialized. */
@@ -542,33 +557,84 @@ static void init_notifications(void) {
       (intnat *)lwt_unix_malloc(notification_count * sizeof(intnat));
 }
 
-static void resize_notifications(void) {
-  long new_notification_count = notification_count * 2;
-  intnat *new_notifications =
-      (intnat *)lwt_unix_malloc(new_notification_count * sizeof(intnat));
-  memcpy((void *)new_notifications, (void *)notifications,
-         notification_count * sizeof(intnat));
-  free(notifications);
-  notifications = new_notifications;
-  notification_count = new_notification_count;
+/* Grows the full buffer. Called with [notification_mutex] held, and returns
+   with it held and room in the buffer. The mutex is released around malloc
+   and free, and is never held across them: a signal handler may wait for the
+   mutex on a thread that it interrupted inside malloc, and that thread holds
+   the allocator's lock.
+
+   While the mutex is released, another sender may grow the buffer, and the
+   loop may empty it. So the state is checked again each time the mutex is
+   taken back. Returns the buffer that the caller must free once it has
+   released the mutex, or NULL. */
+static intnat *grow_notifications(void) {
+  intnat *spare = NULL;
+  while (notification_index == notification_count) {
+    long count = notification_count;
+    intnat *bigger;
+    lwt_unix_mutex_unlock(&notification_mutex);
+    free(spare);
+    bigger = (intnat *)lwt_unix_malloc(count * 2 * sizeof(intnat));
+    lwt_unix_mutex_lock(&notification_mutex);
+    if (notification_count == count && notification_index == count) {
+      memcpy((void *)bigger, (void *)notifications, count * sizeof(intnat));
+      spare = notifications;
+      /* Publish the larger buffer before its new size: a fork in between may
+         safely leave the child with the larger buffer and the smaller count,
+         never the smaller buffer and the larger count. */
+      notifications = bigger;
+#if defined(__GNUC__) || defined(__clang__)
+      __atomic_store_n(&notification_count, count * 2, __ATOMIC_RELEASE);
+#else
+      notification_count = count * 2;
+#endif
+    } else {
+      /* Another sender grew the buffer, or the loop emptied it. */
+      spare = bigger;
+    }
+  }
+  return spare;
 }
 
-void lwt_unix_send_notification(intnat id) {
+/* Sends [id]. Returns 0, or the error of the write that wakes the main thread,
+   for the caller to report once the lock is released and the signal mask
+   restored.
+
+   [signum] is the signal being handled, or -1 for an ordinary send. Callers
+   without the runtime lock (signal handlers, worker threads, and the Windows
+   Ctrl+C console handler) call this function instead of
+   [lwt_unix_send_notification] so that a wake-up error does not raise. A
+   signal handler may not allocate either, so with a full buffer and
+   [signum >= 0] it marks the signal pending instead of growing the buffer,
+   and recv_notifications adds the signal's notification. The Windows Ctrl+C
+   handler passes SIGINT too, so repeated Ctrl+C events merge when the buffer
+   is full. No wake-up is needed then, as a notification is already pending.
+   Several deliveries of one signal merge into one, as POSIX does with pending
+   signals. */
+static int send_notification(intnat id, int signum) {
   int ret;
+  int error = 0;
+  intnat *spare = NULL;
 #if !defined(LWT_ON_WINDOWS)
   sigset_t new_mask;
   sigset_t old_mask;
-  int error;
   sigfillset(&new_mask);
   pthread_sigmask(SIG_SETMASK, &new_mask, &old_mask);
-#else
-  DWORD error;
 #endif
   lwt_unix_mutex_lock(&notification_mutex);
+  if (notification_index > 0 && notification_index == notification_count) {
+    /* The buffer is full, and so a notification is already pending. */
+    if (signum >= 0) {
+      signal_overflow[signum] = 1;
+      signal_overflow_id[signum] = id;
+      goto done;
+    }
+    /* This may release the mutex, so decide about the wake-up only after. */
+    spare = grow_notifications();
+  }
   if (notification_index > 0) {
     /* There is already a pending notification in the buffer, no
        need to signal the main thread. */
-    if (notification_index == notification_count) resize_notifications();
     notifications[notification_index++] = id;
   } else {
     /* There is none, notify the main thread. */
@@ -577,25 +643,33 @@ void lwt_unix_send_notification(intnat id) {
 #if defined(LWT_ON_WINDOWS)
     if (ret == SOCKET_ERROR) {
       error = WSAGetLastError();
-      if (error != WSANOTINITIALISED) {
-        lwt_unix_mutex_unlock(&notification_mutex);
-        win32_maperr(error);
-        uerror("send_notification", Nothing);
-      } /* else we're probably shutting down, so ignore the error */
+      /* Not initialized: we are probably shutting down, so ignore it. */
+      if (error == WSANOTINITIALISED) error = 0;
     }
 #else
-    if (ret < 0) {
-      error = errno;
-      lwt_unix_mutex_unlock(&notification_mutex);
-      pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
-      unix_error(error, "send_notification", Nothing);
-    }
+    if (ret < 0) error = errno;
 #endif
   }
+done:
   lwt_unix_mutex_unlock(&notification_mutex);
 #if !defined(LWT_ON_WINDOWS)
   pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
 #endif
+  /* Not even free(NULL) on the signal handler's path. */
+  if (spare != NULL) free(spare);
+  return error;
+}
+
+void lwt_unix_send_notification(intnat id) {
+  int error = send_notification(id, -1);
+  if (error != 0) {
+#if defined(LWT_ON_WINDOWS)
+    win32_maperr(error);
+    uerror("send_notification", Nothing);
+#else
+    unix_error(error, "send_notification", Nothing);
+#endif
+  }
 }
 
 value lwt_unix_send_notification_stub(value id) {
@@ -603,8 +677,37 @@ value lwt_unix_send_notification_stub(value id) {
   return Val_unit;
 }
 
+/* The size of the buffer that notification [id] goes to, for the tests
+   (signal_full_buffer and notification_growth). There is one buffer, so [id]
+   only says which notification the test has. */
+CAMLprim value lwt_unix_notification_buffer_size(value id) {
+  long count;
+#if !defined(LWT_ON_WINDOWS)
+  sigset_t new_mask, old_mask;
+  sigfillset(&new_mask);
+  pthread_sigmask(SIG_SETMASK, &new_mask, &old_mask);
+#endif
+  (void)id;
+  lwt_unix_mutex_lock(&notification_mutex);
+  count = notification_count;
+  lwt_unix_mutex_unlock(&notification_mutex);
+#if !defined(LWT_ON_WINDOWS)
+  pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
+#endif
+  return Val_long(count);
+}
+
+/* How many signals the handler marked pending instead of buffering them. Under
+   [notification_mutex]. */
+static int signal_overflow_count(void) {
+  int signum, n = 0;
+  for (signum = 0; signum < NSIG; signum++)
+    if (signal_overflow[signum]) n++;
+  return n;
+}
+
 value lwt_unix_recv_notifications(void) {
-  int ret, i, current_index;
+  int ret, i, signum, current_index;
   value result;
 #if !defined(LWT_ON_WINDOWS)
   sigset_t new_mask;
@@ -641,16 +744,22 @@ value lwt_unix_recv_notifications(void) {
      resulting in a classical deadlock,
      when thread in question tries another send
     */
-    current_index = notification_index;
+    current_index = notification_index + signal_overflow_count();
     lwt_unix_mutex_unlock(&notification_mutex);
     result = caml_alloc_tuple(current_index);
     lwt_unix_mutex_lock(&notification_mutex);
     /* check that no new notifications appeared meanwhile (rare) */
-  } while (current_index != notification_index);
+  } while (current_index != notification_index + signal_overflow_count());
 
   /* Read all pending notifications. */
   for (i = 0; i < notification_index; i++)
     Field(result, i) = Val_long(notifications[i]);
+  /* Then the signals the handler could not buffer. */
+  for (signum = 0; signum < NSIG; signum++)
+    if (signal_overflow[signum]) {
+      signal_overflow[signum] = 0;
+      Field(result, i++) = Val_long(signal_overflow_id[signum]);
+    }
   /* Reset the index. */
   notification_index = 0;
   lwt_unix_mutex_unlock(&notification_mutex);
@@ -707,10 +816,10 @@ value lwt_unix_init_notification(void) {
 
 #else /* defined(LWT_ON_WINDOWS) */
 
-static void set_close_on_exec(int fd) {
+static int set_close_on_exec(int fd) {
   int flags = fcntl(fd, F_GETFD, 0);
-  if (flags == -1 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == -1)
-    uerror("set_close_on_exec", Nothing);
+  if (flags == -1 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) == -1) return -1;
+  return 0;
 }
 
 #if defined(HAVE_EVENTFD)
@@ -742,46 +851,108 @@ static int pipe_notification_recv(void) {
 }
 
 value lwt_unix_init_notification(void) {
+  enum notification_mode old_mode, new_mode;
+  int (*new_send)(void);
+  int (*new_recv)(void);
+  int new_fds[2] = {-1, -1};
+  int old_fds[2] = {-1, -1};
+  int close_error = 0;
+  sigset_t new_mask, old_mask;
+
   switch (notification_mode) {
-#if defined(HAVE_EVENTFD)
-    case NOTIFICATION_MODE_EVENTFD:
-      notification_mode = NOTIFICATION_MODE_NONE;
-      if (close(notification_fd) == -1) uerror("close", Nothing);
-      break;
-#endif
-    case NOTIFICATION_MODE_PIPE:
-      notification_mode = NOTIFICATION_MODE_NONE;
-      if (close(notification_fds[0]) == -1) uerror("close", Nothing);
-      if (close(notification_fds[1]) == -1) uerror("close", Nothing);
-      break;
     case NOTIFICATION_MODE_NOT_INITIALIZED:
       notification_mode = NOTIFICATION_MODE_NONE;
       init_notifications();
       break;
+#if defined(HAVE_EVENTFD)
+    case NOTIFICATION_MODE_EVENTFD:
+#endif
+    case NOTIFICATION_MODE_PIPE:
     case NOTIFICATION_MODE_NONE:
       break;
     default:
       caml_failwith("notification system in unknown state");
   }
 
+  /* The new descriptor is opened first, while the old one is still in use, so
+     that an error leaves the notification system as it was. */
 #if defined(HAVE_EVENTFD)
-  notification_fd = eventfd(0, 0);
-  if (notification_fd != -1) {
-    notification_mode = NOTIFICATION_MODE_EVENTFD;
-    notification_send = eventfd_notification_send;
-    notification_recv = eventfd_notification_recv;
-    set_close_on_exec(notification_fd);
-    return Val_int(notification_fd);
+  new_fds[0] = eventfd(0, 0);
+  if (new_fds[0] != -1) {
+    if (set_close_on_exec(new_fds[0]) == -1) {
+      int error = errno;
+      close(new_fds[0]);
+      unix_error(error, "set_close_on_exec", Nothing);
+    }
+    new_mode = NOTIFICATION_MODE_EVENTFD;
+    new_send = eventfd_notification_send;
+    new_recv = eventfd_notification_recv;
+  } else
+#endif
+  {
+    if (pipe(new_fds) == -1) uerror("pipe", Nothing);
+    if (set_close_on_exec(new_fds[0]) == -1 ||
+        set_close_on_exec(new_fds[1]) == -1) {
+      int error = errno;
+      close(new_fds[0]);
+      close(new_fds[1]);
+      unix_error(error, "set_close_on_exec", Nothing);
+    }
+    new_mode = NOTIFICATION_MODE_PIPE;
+    new_send = pipe_notification_send;
+    new_recv = pipe_notification_recv;
+  }
+
+  /* After a fork, the child keeps the parent's buffer. The notifications still
+     pending in it are the parent's: a signal was sent to the parent, and the
+     child cancels the parent's jobs. So they are dropped, and so are the
+     signals the handler could not buffer. Their wake-up went to the parent's
+     descriptor, and later senders would see the buffer non-empty and write
+     none: the child's loop would never wake up again.
+
+     In the child of a fork, a thread of the parent, such as a worker sending
+     a job completion, may also have held the mutex at fork time. That thread
+     does not exist in the child, so the mutex would stay locked, and the
+     first send or receive of the child would block forever.
+
+     The switch and mutex reinitialization are made with every signal blocked,
+     as senders do around the buffer: a signal handler running in the middle
+     would otherwise see a half-initialized mutex, or write to a descriptor
+     about to be closed and leave an id in the buffer with no wake-up. */
+  sigfillset(&new_mask);
+  pthread_sigmask(SIG_SETMASK, &new_mask, &old_mask);
+  old_mode = notification_mode;
+#if defined(HAVE_EVENTFD)
+  if (old_mode == NOTIFICATION_MODE_EVENTFD) {
+    lwt_unix_mutex_init(&notification_mutex);
+    old_fds[0] = notification_fd;
   }
 #endif
+  if (old_mode == NOTIFICATION_MODE_PIPE) {
+    lwt_unix_mutex_init(&notification_mutex);
+    old_fds[0] = notification_fds[0];
+    old_fds[1] = notification_fds[1];
+  }
+#if defined(HAVE_EVENTFD)
+  if (new_mode == NOTIFICATION_MODE_EVENTFD) notification_fd = new_fds[0];
+#endif
+  if (new_mode == NOTIFICATION_MODE_PIPE) {
+    notification_fds[0] = new_fds[0];
+    notification_fds[1] = new_fds[1];
+  }
+  notification_send = new_send;
+  notification_recv = new_recv;
+  notification_mode = new_mode;
+  notification_index = 0;
+  memset(signal_overflow, 0, sizeof signal_overflow);
+  pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
 
-  if (pipe(notification_fds) == -1) uerror("pipe", Nothing);
-  set_close_on_exec(notification_fds[0]);
-  set_close_on_exec(notification_fds[1]);
-  notification_mode = NOTIFICATION_MODE_PIPE;
-  notification_send = pipe_notification_send;
-  notification_recv = pipe_notification_recv;
-  return Val_int(notification_fds[0]);
+  /* Nothing writes to the old descriptors any more. */
+  if (old_fds[0] != -1 && close(old_fds[0]) == -1) close_error = errno;
+  if (old_fds[1] != -1 && close(old_fds[1]) == -1 && close_error == 0)
+    close_error = errno;
+  if (close_error != 0) unix_error(close_error, "close", Nothing);
+  return Val_int(new_fds[0]);
 }
 
 #endif /* defined(LWT_ON_WINDOWS) */
@@ -790,12 +961,7 @@ value lwt_unix_init_notification(void) {
    | Signals                                                         |
    +-----------------------------------------------------------------+ */
 
-#ifndef NSIG
-#define NSIG 64
-#endif
-
-/* Notifications id for each monitored signal. */
-static intnat signal_notifications[NSIG];
+/* [signal_notifications] is declared with the notification buffer, above. */
 
 CAMLextern int caml_convert_signal_number(int);
 
@@ -813,14 +979,21 @@ static void handle_signal(int signum) {
          function. */
       signal(signum, handle_signal);
 #endif
-      lwt_unix_send_notification(id);
+      (void)send_notification(id, signum);
     }
   }
   errno = saved_errno;
 }
 
+/* For an engine that forwards signals ([Lwt_engine.forwards_signal]). Called
+   from OCaml, not from a signal handler, so the notification takes the
+   ordinary path: the buffer may grow, and an error is raised. */
 CAMLprim value lwt_unix_handle_signal(value val_signum) {
-  handle_signal(caml_convert_signal_number(Int_val(val_signum)));
+  int signum = caml_convert_signal_number(Int_val(val_signum));
+  if (signum >= 0 && signum < NSIG) {
+    intnat id = signal_notifications[signum];
+    if (id != -1) lwt_unix_send_notification(id);
+  }
   return Val_unit;
 }
 
@@ -830,7 +1003,7 @@ static BOOL WINAPI handle_break(DWORD event) {
   intnat id = signal_notifications[SIGINT];
   if (id == -1 || (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT))
     return FALSE;
-  lwt_unix_send_notification(id);
+  (void)send_notification(id, SIGINT);
   return TRUE;
 }
 #endif
@@ -945,7 +1118,10 @@ static void execute_job(lwt_unix_job job) {
   if (job->fast == 0) {
     lwt_unix_mutex_unlock(&job->mutex);
     DEBUG("notifying the main thread");
-    lwt_unix_send_notification(job->notification_id);
+    /* Not lwt_unix_send_notification, which raises on error: this thread
+       does not hold the runtime lock, and raising here is not allowed. A
+       failed wake-up write is ignored, as in the signal handler. */
+    (void)send_notification(job->notification_id, -1);
   } else {
     lwt_unix_mutex_unlock(&job->mutex);
     DEBUG("not notifying the main thread");

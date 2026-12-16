@@ -882,7 +882,8 @@ val async_exception_hook : (exn -> unit) ref
 
     This reference is used by {!Lwt.async}, {!Lwt.on_cancel}, {!Lwt.on_success},
     {!Lwt.on_failure}, {!Lwt.on_termination}, {!Lwt.on_any},
-    {!Lwt_react.of_stream}, and the deprecated {!Lwt.ignore_result}.
+    {!Lwt_unix.on_signal}, {!Lwt_unix.on_signal_full}, {!Lwt_react.of_stream},
+    and the deprecated {!Lwt.ignore_result}.
 
     The initial, default implementation prints the exception, then terminates
     the process with non-zero exit status, as if the exception had reached the
