@@ -59,7 +59,8 @@
     (Cuihtlauac Alvarado, #1154, #1155)
 
   * Lwt.cancel: when cancelling propagates to multiple promises, it respects
-    resource (locks, pools, conditions, mvar) management. (Vincent Balat, #1169)
+    resource (locks, pools, conditions, mvar, bounded streams) management.
+    (Vincent Balat, #1169, #1170, #1171)
 
   * Lwt_unix.fork: when a notification was pending at the fork, a job
     completion or a signal for example, the child's loop never woke up again
