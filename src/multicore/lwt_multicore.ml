@@ -224,7 +224,7 @@ let retire_loop l =
    domain, so this is the only loop a child of a fork can have. *)
 let main_loop : loop option Atomic.t = Atomic.make None
 
-let self_slot : loop Lwt_dls.t =
+let domain_loop : loop Lwt_dls.t =
   Lwt_dls.new_key (fun () ->
     (* After the retirement, a loop could not be woken. *)
     if (Lwt_unix.notification_channel_closed [@alert "-trespassing"]) ()
@@ -260,7 +260,7 @@ let self_slot : loop Lwt_dls.t =
         raise Loop_retired)
 
 let self () =
-  let l = Lwt_dls.get self_slot in
+  let l = Lwt_dls.get domain_loop in
   if Atomic.get l.retired then raise Loop_retired;
   l
 
