@@ -777,26 +777,32 @@ let await_and_join done_ domain =
    | Following a promise of another loop                             |
    +-----------------------------------------------------------------+ *)
 
-(* Keys of the followed promises in their loops' tables. Made by the follower,
-   so that it can name the promise when it cancels. *)
+(* [follow_keys] generates the keys of the [followed] tables. The follower
+   creates the key, so that it can name the promise when it cancels. *)
 let follow_keys = Atomic.make 0
 
-(* [follow ~send ~cancel start] runs [start ()] on the loop that [send]
-   posts to, and gives back the outcome of the promise it returns as a local
-   promise. The answer is posted to the follower's loop, which resolves its own
-   promise: nothing is shared, so no lock. A late answer, after a
-   cancellation, is dropped by [Lwt.wakeup_result], which does nothing on a
-   canceled promise.
+(* [follow ~send ~cancel start] runs [start ()] on the loop that [send] posts
+   to, the target. The calling loop is the follower. [follow] returns a promise
+   of the follower that gets the outcome of the promise returned by
+   [start ()].
 
-   Over there, the promise is kept in the loop's table until it is resolved,
-   the loop is retired (the follower gets [Loop_retired]), or the follower
-   cancels (the promise is canceled too if [cancel]). The first of the three
-   removes the entry, and the others then do nothing: the promise may still be
-   resolved after the retirement, by a [Domain.at_exit] callback for
-   instance.
+   The target posts the outcome to the follower, which resolves its own
+   promise. Each promise is only used by its own loop, so no lock is needed.
+   An outcome that arrives after the follower canceled is dropped:
+   [Lwt.wakeup_later_result] does nothing on a canceled promise.
 
-   The promise is rejected with [Loop_retired] at once if the target loop is
-   already retired, or if the loop of the caller is: the answer could not come
+   The target keeps the promise returned by [start ()] in its [followed] table
+   until one of three events:
+   - the promise is resolved;
+   - the target is retired, and the follower gets [Loop_retired];
+   - the follower cancels, and the target cancels the promise too if [cancel]
+     is [true].
+   The event that happens first removes the entry. The later events find no
+   entry, and do nothing. For instance, a [Domain.at_exit] callback may
+   resolve the promise after the target is retired.
+
+   If the target or the follower is already retired, the returned promise is
+   rejected with [Loop_retired] at once, since the outcome could not come
    back. *)
 let follow ~send ~cancel start =
   match self () with
@@ -804,11 +810,12 @@ let follow ~send ~cancel start =
   | follower -> (
       let mine, u = Lwt.task () in
       let key = Atomic.fetch_and_add follow_keys 1 in
-      (* Cleared when the follower cancels, so that work not started yet is not
-         started at all. *)
+      (* [wanted] is [true] until the follower cancels. Once it is [false],
+         [run] no longer calls [start]. *)
       let wanted = Atomic.make true in
-      (* Runs over there, and resolves [mine] here. The follower's loop may be
-         gone, and then nobody waits. *)
+      (* [answer] runs on the target. It posts the outcome to the follower,
+         which resolves [mine]. If the follower is retired, nobody waits for
+         the outcome, and [answer] drops it. *)
       let answer outcome =
         try
           post follower
@@ -820,8 +827,9 @@ let follow ~send ~cancel start =
         if Atomic.get wanted
         then begin
           let here = self () in
-          (* An exception that the filter lets through ends this loop, past the
-             drain: answer first, or the follower would wait forever. *)
+          (* An exception that [Lwt.Exception_filter] lets through ends the
+             loop of the target. [answer] must be called before raising it
+             again, or the follower would wait forever. *)
           let p =
             try start ()
             with exn ->
@@ -838,9 +846,11 @@ let follow ~send ~cancel start =
               Hashtbl.remove here.followed key;
               answer outcome)
           in
-          (* [Lwt.on_any] may raise [Lwt.Domain_crossing] if [start] returned a
-             pending promise owned by another domain. Clean up and reject the
-             caller rather than leaking the entry and hanging. *)
+          (* [Lwt.on_any] raises [Lwt.Domain_crossing] if [start] returned a
+             pending promise of another domain. The handler below calls
+             [settle], which removes the entry and rejects the promise of the
+             follower. Without it, the entry would leak, and the follower
+             would wait forever. *)
           try Lwt.on_any p (fun v -> settle (Ok v)) (fun e -> settle (Error e))
           with exn ->
             let bt = Printexc.get_raw_backtrace () in
@@ -852,7 +862,9 @@ let follow ~send ~cancel start =
       match send {run; abandon = (fun () -> answer (Error Loop_retired))} with
       | exception Loop_retired -> Lwt.fail Loop_retired
       | () ->
-          (* Posted after [run] by the same sender, so it runs after it. *)
+          (* [send] posted [run] before it posts [withdraw], and the inbox is
+             first-in, first-out. The target thus runs [withdraw] after [run],
+             and [withdraw] finds the entry that [run] added, if any. *)
           Lwt.on_cancel mine (fun () ->
             Atomic.set wanted false;
             let withdraw () =
@@ -869,23 +881,25 @@ let follow ~send ~cancel start =
 
 let adopt (p : 'a Lwt.t) : 'a Lwt.t =
   match Private.promise_owner_domain p with
-  (* Already resolved, so owned by nobody and readable from anywhere. *)
+  (* [p] is already resolved. It has no owner, and any domain can read it. *)
   | None -> p
   | Some owner ->
       if owner = Lwt_dls.self_token ()
       then
-        (* Already ours: adopting it would only add a round trip, so it is
-           returned unchanged. *)
+        (* [p] belongs to the calling domain. Following [p] would only add a
+           round trip, so [adopt] returns [p] unchanged. *)
         p
       else
-        (* Canceling leaves [p] alone, since it is not ours: its callback stays
-           on it until it is resolved, as with any [on_any]. *)
+        (* Canceling the returned promise does not cancel [p], which belongs
+           to another domain. The callback that [follow] attaches to [p] stays
+           until [p] is resolved, as with any [Lwt.on_any]. *)
         follow ~send:(post_to_domain (owner :> int)) ~cancel:false (fun () -> p)
 
 let call loop f =
   follow ~send:(post loop) ~cancel:true (fun () -> Lwt.apply f ())
 
-(* [Loop.post] hides it below. *)
+(* [post_job] keeps [post] reachable inside [Loop], where [Loop.post] shadows
+   it. *)
 let post_job = post
 
 module Loop = struct
@@ -904,8 +918,9 @@ module Loop = struct
 
   let call = call
 
-  (* The new domain makes its loop and hands it over, then runs it until
-     [stop]. The caller waits on a condition variable for the handle. *)
+  (* [spawn ()] starts a domain, which creates its loop handle and passes it to
+     the caller. The caller waits for the handle on a condition variable. The
+     domain then runs its loop until [stop] is called. *)
   let spawn () =
     let mu = Stdlib.Mutex.create () in
     let cv = Stdlib.Condition.create () in
@@ -926,9 +941,11 @@ module Loop = struct
         | exception exn -> publish (Error exn)
         | l, stopped, stop -> (
             publish (Ok (l, stopped, stop));
-            (* Reported through [done_], not raised out of the domain, so that
-               the thread that joins it does not die of it and [Lwt_preemptive]
-               is only used once the loop has ended. *)
+            (* The outcome of the loop goes to [done_], and is not raised out of
+               the domain. An exception raised out of the domain would be
+               raised again by [Domain.join], in the thread that joins the
+               domain. [done_] also lets [await_and_join] wait for the end of
+               the loop before it uses an [Lwt_preemptive] thread. *)
             match Lwt_main.run stopped with
             | () -> Ivar.resolve done_ ()
             | exception exn -> Ivar.reject done_ exn))
@@ -956,9 +973,9 @@ module Loop = struct
         in
         {loop = l; stop_loop}
 
-  (* The request goes through the inbox, after the work posted before it. The
-     domain is joined from a system thread once its loop ends, so that this
-     loop keeps running meanwhile. *)
+  (* [stop s] posts the stop request to the inbox of the loop, after the jobs
+     posted before it. It then waits for the loop to end, and joins the domain
+     (see [await_and_join]). *)
   let stop s = s.stop_loop ()
 
   let with_loop f =
