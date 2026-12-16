@@ -987,10 +987,15 @@ end
    | Mutual exclusion, conditions, counting                          |
    +-----------------------------------------------------------------+ *)
 
-(* The three below keep their state under an ordinary mutex, and their waiters
-   in a queue. A served waiter that turns out to be canceled hands the
-   resource back through the release path (see [wake]). Each hand-back
-   consumes one waiter, so the chain of hand-backs terminates. *)
+(* [Mutex], [Semaphore] and [Condition] keep their state under a
+   [Stdlib.Mutex], and their waiters in a queue.
+
+   A waiter may be canceled after it was served. What the waiter was served
+   then goes back through the [on_dead] argument of [wake_with], which is the
+   release function: [Mutex.hand_over], [Semaphore.release] or
+   [Condition.signal]. The release function serves the next waiter. Each call
+   of the release function pops a waiter from the queue, so a chain of such
+   calls ends. *)
 
 module Mutex = struct
   type t = {guard : Stdlib.Mutex.t; mutable held : bool; waiters : unit waiters}
@@ -1017,8 +1022,9 @@ module Mutex = struct
     Stdlib.Mutex.unlock t.guard;
     free
 
-  (* Hands the lock to the next live waiter, or releases it. Also the path taken
-     when a served waiter turns out to have been canceled. *)
+  (* [hand_over t] passes the lock to the next live waiter, or frees the lock
+     if no waiter is live. It is also the [on_dead] of a served waiter that
+     turns out to be canceled. *)
   let rec hand_over t =
     Stdlib.Mutex.lock t.guard;
     match waiters_pop t.waiters with
@@ -1026,8 +1032,8 @@ module Mutex = struct
         t.held <- false;
         Stdlib.Mutex.unlock t.guard
     | Some w ->
-        (* The lock stays held and passes to [w] without becoming free, so that
-           no third party can jump the queue. *)
+        (* The lock passes to [w] without being freed, so that no other loop
+           can take it first. *)
         Stdlib.Mutex.unlock t.guard;
         wake w () ~on_dead:(fun () -> hand_over t)
 
@@ -1040,9 +1046,10 @@ module Mutex = struct
       hand_over t
     end
 
-  (* The fast path allocates nothing. A waiter is made only when needed,
-     outside the lock, and the test is made again with it in hand. The other
-     waits of this module have the same shape. *)
+  (* [lock t] allocates nothing when the lock is free. Otherwise, it releases
+     [t.guard], creates a waiter (see [new_waiter]), and tries again with the
+     waiter. [Ivar.await], [Semaphore.acquire], [Channel.push], [Channel.take]
+     and [Workers.q_push] have the same structure. *)
   let lock t =
     let rec attempt waiter =
       Stdlib.Mutex.lock t.guard;
@@ -1093,7 +1100,6 @@ module Semaphore = struct
     Stdlib.Mutex.unlock t.guard;
     available
 
-  (* Gives the unit to the next live waiter, or puts it back in the count. *)
   let rec release t =
     Stdlib.Mutex.lock t.guard;
     match waiters_pop t.waiters with
@@ -1139,8 +1145,8 @@ module Condition = struct
 
   let create () = {guard = Stdlib.Mutex.create (); waiters = waiters_create ()}
 
-  (* A signal holds no resource: with no live waiter, the value is dropped,
-     as in [Lwt_condition]. *)
+  (* A signal holds no resource. When no waiter is live, [signal] drops the
+     value, as [Lwt_condition.signal] does. *)
   let rec signal t v =
     Stdlib.Mutex.lock t.guard;
     let w = waiters_pop t.waiters in
@@ -1177,8 +1183,9 @@ module Condition = struct
           Stdlib.Mutex.lock t.guard;
           waiters_withdraw t.waiters w;
           Stdlib.Mutex.unlock t.guard);
-        (* Release the mutex while waiting, and take it again afterwards, so
-           that a signaling loop can get in. *)
+        (* [wait] releases [mutex] while it waits, so that the loop that
+           signals can take it. [wait] takes [mutex] again before
+           returning. *)
         Mutex.unlock mutex;
         Lwt.finalize
           (fun () -> w.w_promise)
@@ -1193,22 +1200,24 @@ module Channel = struct
     ; capacity : int
     ; items : 'a queue
     ; takers : 'a option waiters
-      (* Loops waiting to take. Each gets an option, [None] meaning that the
-         channel is closed and drained, so that a consumer sees the end
-         instead of waiting forever. *)
+      (* [takers] are the loops waiting to take an item. A taker receives
+         [Some item], or [None] when the channel is closed. *)
     ; room : unit waiters
-      (* Loops waiting for room. They carry no value. A woken pusher holds a
-         reservation, and retries. *)
+      (* [room] are the loops waiting for room to push an item. They receive
+         no value. A woken pusher holds a reservation, and pushes again. *)
     ; mutable size : int
-      (* Kept, so that a push does not walk the lists under the lock. *)
+      (* [size] is the number of items in [items]. It is kept so that a push
+         does not walk the lists with the lock held. *)
     ; mutable reserved : int
-      (* Room reserved for woken pushers that have not retried yet: a newcomer
-         counts it as taken, so a waiting pusher cannot be overtaken. A
-         canceled pusher gives its reservation back. *)
+      (* [reserved] is the room reserved for the woken pushers that have not
+         pushed again yet. A new pusher counts this room as taken, so that it
+         cannot overtake a woken pusher. A canceled pusher gives its
+         reservation back. *)
     ; mutable closed : bool
     ; mutable orphan : ('a -> unit) option
-      (* Set by [kill], for a service whose loop died: what to do with an item
-         given back to the channel, which nobody will take. *)
+      (* [orphan] is [None] until [kill] sets it, when the loop of a service
+         died. The [orphan] function then receives the items given back to
+         the channel, since nobody will take them. *)
     }
 
   let create ~capacity =
@@ -1235,9 +1244,10 @@ module Channel = struct
     Stdlib.Mutex.unlock t.guard;
     closed
 
-  (* Hands [v] to a waiting taker, or stores it. Also the path of a value given
-     back by a canceled taker, which goes to the front, so that order is
-     kept. *)
+  (* [deposit t v] takes back the item [v] from a taker that could not take it
+     (see [wake_with]). It hands [v] to the next waiting taker, or to [orphan]
+     after [kill]. Otherwise, it stores [v] at the front of the channel, so
+     that the order of the items is kept. *)
   let rec deposit t v =
     Stdlib.Mutex.lock t.guard;
     match waiters_pop t.takers with
@@ -1254,12 +1264,15 @@ module Channel = struct
           t.size <- t.size + 1;
           Stdlib.Mutex.unlock t.guard)
 
-  (* Room may have appeared: reserves it for the first waiting pusher, if the
-     room is real (a value given back can hold the channel over its bound).
-     For a rendezvous channel ([capacity = 0]), a waiting pusher is woken when
-     no buffered item is waiting and there are more waiting takers than
-     reserved pushers. Called in the critical section that freed the room or
-     added a taker. *)
+  (* [reserve_locked t] reserves room for the first waiting pusher, if there is
+     room, and returns this pusher. It is called in the critical section that
+     freed room or added a taker.
+
+     An item given back can make the channel exceed its capacity, so freeing
+     room does not always leave room. In a rendezvous channel
+     ([capacity = 0]), [reserve_locked] reserves room for a pusher when no
+     item is buffered and more takers are waiting than pushers hold a
+     reservation. *)
   let reserve_locked t =
     let can_reserve =
       if t.capacity = 0
@@ -1275,9 +1288,10 @@ module Channel = struct
           t.reserved <- t.reserved + 1;
           Some w
 
-  (* A taker to hand an item to at once. In a rendezvous channel, the first
-     [reserved] takers are kept for the pushers woken for them, so that a
-     newcomer does not overtake a pusher whose loop has not retried yet. *)
+  (* [free_taker_locked t] returns a taker that can receive an item at once. In
+     a rendezvous channel, [reserved] of the takers are kept for the woken
+     pushers. [free_taker_locked] then returns a taker only when more takers
+     are waiting, so that a new pusher does not overtake a woken pusher. *)
   let free_taker_locked t =
     if t.capacity = 0 && t.reserved >= t.takers.live
     then None
@@ -1287,8 +1301,9 @@ module Channel = struct
     | None -> ()
     | Some w -> wake w () ~on_dead:(fun () -> release_reservation t)
 
-  (* A reservation that will not be used, by a pusher canceled after it was
-     served: the slot goes to the next pusher, or is free. *)
+  (* [release_reservation t] runs when a pusher is canceled after it was
+     served. The room reserved for this pusher goes to the next pusher, or
+     becomes free. *)
   and release_reservation t =
     Stdlib.Mutex.lock t.guard;
     t.reserved <- t.reserved - 1;
@@ -1296,7 +1311,8 @@ module Channel = struct
     Stdlib.Mutex.unlock t.guard;
     wake_reserved t next
 
-  (* The retry of a woken pusher, which holds a reservation. *)
+  (* [push_reserved t v] is the second attempt of a woken pusher, which holds a
+     reservation. *)
   let rec push_reserved t v =
     Stdlib.Mutex.lock t.guard;
     t.reserved <- t.reserved - 1;
@@ -1308,8 +1324,8 @@ module Channel = struct
     else
       match waiters_pop t.takers with
       | Some taker ->
-          (* Straight to a consumer that came meanwhile; the reserved slot is
-             then unused, and goes to the next pusher. *)
+          (* A taker is waiting, and [v] goes directly to it. The reserved
+             room is not used, and goes to the next pusher. *)
           let next = reserve_locked t in
           Stdlib.Mutex.unlock t.guard;
           iter_all
@@ -1320,7 +1336,8 @@ module Channel = struct
       | None ->
           if t.capacity = 0
           then begin
-            (* The taker that woke us was canceled meanwhile: wait again. *)
+            (* The taker that this pusher was woken for has been canceled
+               meanwhile. The pusher waits again. *)
             Stdlib.Mutex.unlock t.guard;
             push t v
           end
@@ -1342,7 +1359,8 @@ module Channel = struct
       else
         match free_taker_locked t with
         | Some taker ->
-            (* Straight to a waiting consumer, without touching the buffer. *)
+            (* A taker is waiting, and [v] goes directly to it, without being
+               buffered. *)
             Stdlib.Mutex.unlock t.guard;
             wake taker (Some v) ~on_dead:(fun () -> deposit t v);
             Lwt.return_unit
@@ -1355,9 +1373,10 @@ module Channel = struct
               Lwt.return_unit
             end
             else
-              (* Full, reservations included: wait for room, which will be
-                 reserved for us, and retry then. The value stays with us, so
-                 canceling a push is harmless. *)
+              (* The channel is full, counting the reservations. The pusher
+                 waits for room, which will be reserved for it, and then
+                 pushes again. The pusher keeps [v] meanwhile, so canceling
+                 the push loses nothing. *)
               match waiter with
               | None ->
                   Stdlib.Mutex.unlock t.guard;
@@ -1379,7 +1398,7 @@ module Channel = struct
       match queue_pop t.items with
       | Some v ->
           t.size <- t.size - 1;
-          (* Taking freed a slot, so a blocked producer may go. *)
+          (* Taking [v] freed room for a waiting pusher. *)
           let next = reserve_locked t in
           Stdlib.Mutex.unlock t.guard;
           wake_reserved t next;
@@ -1448,8 +1467,8 @@ module Channel = struct
         Stdlib.Mutex.unlock t.guard;
         if closed then `Closed else `Empty
 
-  (* Closes the channel, under the lock. Returns the waiters to wake, outside
-     it. *)
+  (* [close_locked t] returns the waiters to wake up, which the caller wakes up
+     once the lock is released. *)
   let close_locked t =
     if t.closed
     then ([], []), ([], [])
@@ -1458,8 +1477,9 @@ module Channel = struct
       waiters_take_all t.takers, waiters_take_all t.room
     end
 
-  (* Consumers get the end of the channel, and producers waiting for room are
-     rejected, since pushing to a closed channel fails. *)
+  (* [wake_closed] wakes up the waiters of a closed channel. The takers receive
+     [None], the end of the channel. The pushers are rejected with [Closed],
+     since pushing to a closed channel fails. *)
   let wake_closed (takers, room) =
     iter_all
       (fun f -> f ())
@@ -1481,9 +1501,11 @@ module Channel = struct
     Stdlib.Mutex.unlock t.guard;
     wake_closed taken
 
-  (* For a service whose loop died: closes the channel, and hands the items it
-     holds, and those given back to it later, to [orphan]. All under one lock,
-     so that no item is stored after it. *)
+  (* [kill t orphan] runs when the loop of a service died. With the lock held,
+     it sets [t.orphan], takes the items out of the channel, and closes the
+     channel. No item is then stored in the channel after [kill]: [deposit]
+     hands the items given back later to [orphan]. Once the lock is released,
+     [kill] hands the items it took to [orphan]. *)
   let kill t orphan =
     Stdlib.Mutex.lock t.guard;
     t.orphan <- Some orphan;
