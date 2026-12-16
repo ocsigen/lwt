@@ -46,16 +46,20 @@ let hooks : hooks Lwt_dls.t =
     ; leave_iter = Lwt_sequence.create ()
     ; exits = Lwt_sequence.create () })
 
-(* Whether [run] is running on this domain. Per domain, so that several loops
-   can run at once. The mutex guards against two system threads of this
-   domain. *)
+(* [running] tells if a thread of this domain is running [run], and which one.
+
+   Each domain can run its own loop, so the record is per domain. Any system
+   thread of the domain may call [run], but only one at a time: [mutex] lets
+   [run] check [state] and update it atomically. *)
 type running =
   { mutable state : [`No | `From_somewhere | `From of string]
   ; mutex : Mutex.t
   ; thread_id : int Atomic.t
-    (* The id of the system thread inside [run], or -1 when no loop runs on this
-       domain. Read without the mutex by other threads of the domain, hence the
-       atomic: see [running_on_same_thread_as_loop]. *)
+    (* [thread_id] is the id of the system thread that is running [run], or -1
+       when no thread of this domain is running [run].
+
+       Other threads of the domain read [thread_id] without taking [mutex] (see
+       [running_on_same_thread_as_loop]), so it is an atomic. *)
   }
 
 let running : running Lwt_dls.t =
@@ -100,15 +104,35 @@ let finished () =
   Atomic.set r.thread_id (-1);
   Mutex.unlock r.mutex
 
-(* See the interface. *)
+(* [running_on_same_thread_as_loop ()] is [true] when the calling system thread
+   is the one running [run] on this domain, or when no thread of this domain is
+   running [run]. It is [false] on the other threads of the domain while a
+   thread is running [run].
+
+   [Lwt_multicore] uses it to decide whether it can resolve a promise of this
+   domain directly. Lwt is not thread-safe, so while a thread runs the loop,
+   the other threads of the domain must not resolve its promises: they post the
+   resolution to the loop instead.
+
+   Resolving a promise does not need a running loop: [Lwt.wakeup] runs the
+   callbacks at once. When no loop runs, nothing prevents two threads of the
+   domain from resolving promises at the same time. As always with Lwt, the
+   program must ensure that only one thread of a domain uses Lwt at a time.
+   [Lwt_multicore] adds a restriction: it only resolves a promise directly on
+   the thread that created the promise. *)
 let running_on_same_thread_as_loop () =
   let t = Atomic.get (Lwt_dls.get running).thread_id in
   t < 0 || t = Thread.id (Thread.self ())
 
-(* Process-wide, unlike the hooks above: [Lwt_multicore] adds one when it is
-   initialized, on whatever domain, and it must apply to every loop. Kept in the
-   order they were added, which is the order they run in: adding is rare,
-   running is at every [run]. *)
+(* [loop_start_hooks] are the functions that [run] calls when it starts.
+
+   Unlike the hooks above, the list is shared by all the domains:
+   [Lwt_multicore] adds a hook when it is initialized, on any domain, and the
+   hook must apply to the loops of every domain.
+
+   The hooks run in the order they were added. [add_loop_start_hook] appends
+   to the list, so that [run] does not have to reverse it. Adding a hook is
+   rare, while every [run] reads the list. *)
 let loop_start_hooks : (unit -> unit) list Atomic.t = Atomic.make []
 
 let rec add_loop_start_hook f =
@@ -116,10 +140,18 @@ let rec add_loop_start_hook f =
   if not (Atomic.compare_and_set loop_start_hooks hooks (hooks @ [f]))
   then add_loop_start_hook f
 
-(* See the interface. A loop that is already running on the calling thread, when
-   a library is loaded by [Dynlink] for instance, would otherwise wait for its
-   next [run]. Another system thread of the same domain must not run [f] while
-   the loop runs. *)
+(* [on_loop_start f] makes every later [run], on any domain, call [f] on its own
+   domain before it runs its promise. If [f] raises, [run] raises the
+   exception. The [run] that runs the exit hooks does not call [f].
+
+   If the calling thread is running [run], [on_loop_start] also calls [f] at
+   once, for this loop. This happens when [Dynlink] loads a library while the
+   loop runs. Without this call, the loop would only call [f] at its next
+   [run]. If another thread of this domain is running [run], [on_loop_start]
+   does not call [f]: the calling thread must not use Lwt while the loop runs.
+
+   [Lwt_multicore] uses [on_loop_start] to register every loop, so that a
+   promise of any loop can be adopted. *)
 let on_loop_start f =
   add_loop_start_hook f;
   let r = Lwt_dls.get running in
@@ -128,8 +160,10 @@ let on_loop_start f =
 let run_loop_start_hooks () =
   List.iter (fun f -> f ()) (Atomic.get loop_start_hooks)
 
-(* [start_hooks] is [false] only for the drain of the exit hooks below: a domain
-   that is exiting starts no new work. *)
+(* [run_with ~start_hooks p] is [Lwt_main.run p], except that it calls the
+   [loop_start_hooks] only when [start_hooks] is [true]. [drain] below passes
+   [false] when it runs the exit hooks, since a program or a domain that is
+   exiting starts no new work. *)
 let run_with ~start_hooks p =
   (* Fail in case a call to Lwt_main.run is nested under another invocation of
      Lwt_main.run on this domain. Another domain running its own loop is not a
