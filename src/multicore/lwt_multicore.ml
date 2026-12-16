@@ -1525,10 +1525,11 @@ end
 
 exception Stopped
 
-(* A rejection with [Channel.Closed], when sending to the channel of a service,
-   means that it was stopped, or that it died: the call did not run.
-   The exception of a death goes only to the calls that were running, and to
-   [stop]. *)
+(* [handle_closed p] turns a rejection of [p] with [Channel.Closed] into a
+   rejection with [Stopped]. A push to the queue of a service or of [Workers]
+   fails with [Channel.Closed] when the service or the workers were stopped or
+   died. The call then did not run. The exception of a death only goes to the
+   calls that were running, and to [stop]. *)
 let handle_closed p =
   Lwt.catch
     (fun () -> p)
@@ -1551,13 +1552,15 @@ module Service = struct
     let death = Atomic.make None in
     let domain =
       Domain.spawn (fun () ->
-        (* Set once [serve] finishes draining the channel normally, before
-           [dispose] runs. A failure of [dispose] fails [stop] without
-           masking [Stopped] on later calls. *)
+        (* [drained] is [true] once [serve] has emptied the channel normally,
+           before [dispose] runs. An exception raised after that comes from
+           [dispose]. This exception fails [stop], but it is not a death of
+           the service. *)
         let drained = ref false in
-        (* Replies of the requests currently being served. They are no longer
-           in the queue, so they are kept here for a death of the service to
-           reject them. Touched only on this service's domain. *)
+        (* [in_flight] holds the replies of the requests being served. These
+           requests are no longer in the channel, so a death of the service
+           finds their replies here to reject them. Only the domain of the
+           service accesses this table. *)
         let in_flight : (int, 'res Ivar.t) Hashtbl.t =
           Hashtbl.create max_concurrency
         in
@@ -1567,19 +1570,18 @@ module Service = struct
             Lwt.bind (Channel.take requests) (function
               | None -> Lwt.return_unit
               | Some r when Option.is_some (Atomic.get death) ->
-                  (* Taken by a loop run after the death, by an exit hook. It
-                     did not run. *)
+                  (* After a death, an exit hook may run the loop again, and
+                     take [r]. The handler is not run, and [r] gets
+                     [Stopped]. *)
                   ignore (Ivar.try_reject r.reply Stopped);
                   Lwt.return_unit
-              | Some r when Atomic.get r.canceled ->
-                  (* Canceled while still queued: skip running the handler. *)
-                  worker ()
+              | Some r when Atomic.get r.canceled -> worker ()
               | Some r ->
                   let id = !next_id in
                   incr next_id;
                   Hashtbl.replace in_flight id r.reply;
-                  (* The reply may already be rejected, if the service died
-                     meanwhile. *)
+                  (* If the service died meanwhile, the reply is already
+                     rejected, and [Ivar.try_resolve] does nothing. *)
                   Lwt.bind
                     (Lwt.catch
                        (fun () ->
@@ -1608,9 +1610,9 @@ module Service = struct
               | Some f when Option.is_none (Atomic.get death) ->
                   Lwt.apply f state
               | Some _ | None ->
-                  (* Not after a death: a loop run later on this domain, by
-                     an exit hook, can still end [serve], but the state is
-                     that of a dead service. *)
+                  (* [dispose] is not called after a death. An exit hook may
+                     run the loop again on this domain, and end [serve], but
+                     the state belongs to a dead service. *)
                   Lwt.return_unit
             in
             Lwt.bind
@@ -1619,21 +1621,29 @@ module Service = struct
                  (fun exn -> Lwt.bind (run_dispose ()) (fun () -> Lwt.fail exn)))
               run_dispose)
         in
-        (* [init] runs here, on the domain of the service, so that the
-           resources it makes belong to this loop. *)
+        (* [init] runs on the domain of the service, so that the resources it
+           creates belong to the loop of the service. *)
         match Lwt_main.run (run_service ()) with
         | () ->
-            (* Announced before this domain exits, so that [stop] can wait
-               for the work to be finished rather than for the domain to be
-               reaped. *)
+            (* [stopped] is resolved before the domain exits. [stop] waits
+               for [stopped] before it joins the domain, so that the join only
+               takes a system thread while the domain terminates (see
+               [await_and_join]). *)
             Ivar.resolve stopped ()
         | exception exn ->
-            (* The loop died, of an exception it does not catch, or [init] or
-               [dispose] failed. Every call is rejected. The ones being served
-               get the exception. The ones that did not run get [Stopped]: the
-               ones in the channel, and the ones handed to this loop that it
-               did not take, now or when they are given back. No loop is needed
-               for this: the loop may not even start again. *)
+            (* [Lwt_main.run] raised: [init] or [dispose] failed, or the loop
+               raised an exception that it does not catch. This is a death of
+               the service, unless [dispose] failed after [serve] emptied the
+               channel ([drained] is then [true]). In both cases, every call
+               left is rejected:
+               - the calls being served get the exception;
+               - the calls that did not run get [Stopped]. These are the calls
+                 still in the channel, and the calls handed to this loop that
+                 it did not take. These calls come back to the channel later,
+                 and [Channel.deposit] hands them to the [orphan] function of
+                 [Channel.kill].
+               Rejecting them does not need this loop, which may never run
+               again. *)
             if not !drained then Atomic.set death (Some exn);
             Channel.kill requests (fun r ->
               ignore (Ivar.try_reject r.reply Stopped));
@@ -1689,9 +1699,13 @@ end
    | Running work on other domains                                   |
    +-----------------------------------------------------------------+ *)
 
-(* Worker domains taking jobs from one bounded queue, without running an Lwt
-   loop. Lwt callers wait in [room] when the queue is full, and workers wait on
-   a condition variable when it is empty. *)
+(* [Workers] runs jobs on worker domains, which take them from one bounded
+   queue. The worker domains run no Lwt loop. When the queue is full, the
+   callers wait in [room]. When the queue is empty, the worker domains wait on
+   [not_empty].
+
+   With a runner (the [run] argument of [create]), there is no worker domain:
+   the program provides the threads that run the jobs. *)
 module Workers = struct
   type job = {run : unit -> unit; fail : exn -> unit}
 
@@ -1705,16 +1719,22 @@ module Workers = struct
     ; mutable reserved : int
     ; mutable closed : bool
     ; runner : ((unit -> unit) -> unit) option
-      (* The [run] given to [create]. Each job pushed is then taken by a task
-         given to it, not by a worker domain. The fields below serve only this
-         case. *)
-    ; mutable calls : int (* Calls of the runner not returned yet. *)
-    ; mutable running : int (* Jobs taken by a task, not yet finished. *)
+      (* [runner] is the [run] argument of [create]. When [runner] is
+         [Some run], [q_submit] gives [run] one task for each job pushed, and
+         these tasks take the jobs, instead of worker domains. The fields below
+         only matter in this case. *)
+    ; mutable calls : int
+      (* [calls] is the number of calls of [runner] that have not returned
+         yet, including the calls that [q_submit] is about to make. *)
+    ; mutable running : int
+      (* [running] is the number of jobs that a task has taken and not
+         finished yet. *)
     ; mutable failure : exn option
-      (* The first exception that [stop] rejects with. *)
+      (* [failure] is the first exception that [q_record_failure_locked]
+         recorded. [stop] fails with it. *)
     ; idle : unit Ivar.t
-      (* Resolved once the queue is closed, with no job queued or running, and
-         no call of the runner pending. *)
+      (* [idle] is resolved once the queue is closed, with no job queued or
+         running, and no call of [runner] pending. *)
     }
 
   let q_create ~capacity ~runner =
@@ -1738,11 +1758,13 @@ module Workers = struct
   let q_record_failure_locked q exn =
     if Option.is_none q.failure then q.failure <- Some exn
 
-  (* Called outside the lock, with the result of [q_is_idle_locked]. *)
+  (* [q_settle_idle q idle] resolves [q.idle] when [idle] is [true]. Resolving
+     [q.idle] wakes up its waiters, so [q_settle_idle] runs once the lock is
+     released. *)
   let q_settle_idle q idle = if idle then ignore (Ivar.try_resolve q.idle ())
 
-  (* Closes the queue, and takes the callers waiting for room, to be rejected
-     outside the lock. *)
+  (* [q_close_locked q] closes [q], and returns the waiters of [q.room]. Once
+     the lock is released, [q_wake_closed_room] rejects them. *)
   let q_close_locked q =
     if q.closed
     then [], []
@@ -1752,8 +1774,9 @@ module Workers = struct
       waiters_take_all q.room
     end
 
-  (* With a runner, counts the call of the runner that [q_submit] makes for
-     the job, once the lock is released. *)
+  (* [q_enqueue_locked q job] pushes [job] into [q]. With a runner, it also
+     counts in [calls] the call of [runner] that [q_submit] makes for [job]
+     once the lock is released. *)
   let q_enqueue_locked q job =
     queue_push q.items job;
     q.size <- q.size + 1;
@@ -1789,8 +1812,9 @@ module Workers = struct
            ~on_dead:no_give_back)
       (waiters_assemble room)
 
-  (* With a runner. Takes a job without waiting: the task that takes it was
-     given to the runner when the job was pushed. *)
+  (* [q_take_now q] takes a job without waiting. It is only used with a
+     runner: the task that calls it was given to the runner when a job was
+     pushed. *)
   let q_take_now q =
     Stdlib.Mutex.lock q.guard;
     match queue_pop q.items with
@@ -1812,14 +1836,19 @@ module Workers = struct
     Stdlib.Mutex.unlock q.guard;
     q_settle_idle q idle
 
-  (* The task given to the runner: runs one queued job. As many tasks are
-     given as jobs are pushed, so each job is taken by one of them, though not
-     necessarily by the one given when it was pushed. An exception that
-     [Lwt.Exception_filter] lets through is recorded for [stop] and raised
-     again for the runner to handle; [raised] keeps it, so that [q_submit]
-     knows it if the runner raises it in turn. The job runs even if waking the
-     next caller waiting for room fails (its loop could not be notified):
-     once taken, it would otherwise never be answered. *)
+  (* [q_task q started raised ()] is the task given to the runner. It runs one
+     job of the queue. One task is given to the runner for each job pushed, so
+     each job is taken by one task, though not always by the task given when
+     the job was pushed.
+
+     When the job raises an exception that [Lwt.Exception_filter] lets
+     through, [q_task] records it for [stop], and raises it again for the
+     runner to handle. [raised] keeps the exception, so that [q_submit]
+     recognizes it if the runner raises it in turn.
+
+     [q_task] wakes up the next caller waiting for room. If this fails (its
+     loop could not be notified), [q_task] still runs the job it took: nobody
+     else would answer it. *)
   let q_task q started raised () =
     Atomic.set started true;
     match q_take_now q with
@@ -1842,12 +1871,18 @@ module Workers = struct
             Atomic.set raised (Some exn);
             Printexc.raise_with_backtrace exn bt)
 
-  (* A call of the runner returned. If the runner refused the task for [job]
-     (it was shut down, for example), one queued job will never be taken:
-     [job] if it is still queued, or else the oldest one ([job] was taken by
-     the task of an earlier job). It is rejected with [Stopped], and the queue
-     is closed, as when the last worker domain dies. Removing [job] is linear
-     in the length of the queue, at most [capacity], on a rare path. *)
+  (* [q_returned q job outcome] runs when the call of [runner] for [job]
+     returns.
+
+     If the runner refused the task for [job] (because it was shut down, for
+     example), one job of the queue will never be taken. [q_returned] picks
+     [job] if it is still in the queue. Otherwise, another task took [job],
+     and [q_returned] picks the oldest job of the queue. [q_returned] rejects
+     the job it picked with [Stopped], and closes the queue, as when the last
+     worker domain dies.
+
+     Removing [job] from the queue takes linear time, at most [capacity]
+     steps, on a rare path. *)
   let q_returned q job outcome =
     Stdlib.Mutex.lock q.guard;
     q.calls <- q.calls - 1;
@@ -1873,12 +1908,13 @@ module Workers = struct
       ; (fun () -> Option.iter (fun job -> job.fail Stopped) orphan)
       ; (fun () -> q_settle_idle q idle) ]
 
-  (* Called outside the lock once [job] is pushed with [q_enqueue_locked]: the
-     runner may run the task at once, on this thread. If the runner raises
-     before the task starts, it refused it. If it raises after, the exception
-     is recorded for [stop], unless it is the one the task raised, which is
-     recorded already, and has rejected its call: an inline runner should not
-     make the caller fail as well. *)
+  (* [q_submit q job] gives a task to the runner, once [job] has been pushed
+     with [q_enqueue_locked]. It is called with no lock held, since the runner
+     may run the task at once, on this thread.
+
+     If the runner raises before the task starts, it refused the task. If it
+     raises after, [q_returned] records the exception for [stop], unless it is
+     the exception that the task raised, which [q_task] already recorded. *)
   let q_submit q job =
     match q.runner with
     | None -> ()
@@ -1962,8 +1998,11 @@ module Workers = struct
       `Full
     end
 
-  (* Returns the job with the caller waiting for room to wake, which the
-     worker wakes itself: the job must run even if that fails. *)
+  (* [q_take_blocking q] waits for a job. It returns the job, with the waiter
+     of [q.room], if any, for which it reserved the room that the job freed.
+     It returns [None] once [q] is closed and empty. The worker wakes up the
+     waiter itself, since the job must run even if waking up the waiter
+     fails. *)
   let q_take_blocking q =
     Stdlib.Mutex.lock q.guard;
     let rec wait () =
@@ -1995,7 +2034,8 @@ module Workers = struct
       (fun f -> f ())
       [(fun () -> q_wake_closed_room room); (fun () -> q_settle_idle q idle)]
 
-  (* The last worker died: the jobs still queued did not run. *)
+  (* [q_kill q] runs when the last worker died. It closes [q], and rejects the
+     jobs still in [q] with [Stopped], since they did not run. *)
   let q_kill q =
     Stdlib.Mutex.lock q.guard;
     let items = queue_take_all q.items in
@@ -2010,14 +2050,18 @@ module Workers = struct
 
   type t = {jobs : job_queue; workers : (unit Domain.t * unit Ivar.t) array}
 
-  (* A job obeys [Lwt.Exception_filter]: an exception the filter lets through
-     terminates this worker and is reported through [done_], so that [stop]
-     rejects with it. When the last live worker dies, [jobs] is killed so that
-     queued and later calls are rejected with [Stopped] instead of waiting
-     forever. If waking the next caller waiting for room fails (its loop could
-     not be notified), the job taken runs all the same, since nobody else would
-     answer it, and then the exception terminates the worker in the same
-     way. *)
+  (* [worker jobs alive done_ ()] is the main function of a worker domain.
+
+     The [run] function of a job raises the exceptions that
+     [Lwt.Exception_filter] lets through. Such an exception ends the worker.
+     [worker] rejects [done_] with it, so that [stop] fails with it. When the
+     last worker ends this way, [q_kill] rejects the jobs left in the queue,
+     and the later calls, with [Stopped], instead of letting them wait
+     forever.
+
+     If waking up the next caller waiting for room fails (its loop could not be
+     notified), the worker still runs the job it took, since nobody else would
+     answer it. The exception then ends the worker in the same way. *)
   let worker jobs alive done_ () =
     let rec work () =
       match q_take_blocking jobs with
@@ -2050,8 +2094,9 @@ module Workers = struct
          spawned := (d, done_) :: !spawned
        done
      with exn ->
-       (* A domain could not be spawned: the others are stopped, so that none
-          waits for work forever. *)
+       (* A domain could not be spawned. The queue is closed and the domains
+          already spawned are joined, so that none of them waits for work
+          forever. *)
        let bt = Printexc.get_raw_backtrace () in
        q_close jobs;
        List.iter (fun (d, _) -> Domain.join d) !spawned;
@@ -2083,7 +2128,8 @@ module Workers = struct
   let make_job f x =
     let result = Ivar.create () in
     let canceled = Atomic.make false in
-    (* Runs on a worker. The result travels as data. *)
+    (* [run] runs on a worker. It passes the result to the calling loop through
+       [result]. *)
     let run () =
       if not (Atomic.get canceled)
       then
