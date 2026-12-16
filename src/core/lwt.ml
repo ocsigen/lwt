@@ -3185,16 +3185,14 @@ module Private = struct
     if (owner :> int) <> (Lwt_dls.self_token () :> int)
     then raise Domain_crossing
 
-  (* [promise_owner_domain p] is the identifier of the domain that owns [p], or
-     [None] if [p] is already resolved: a resolved promise has no owner. Used by
-     [Lwt_multicore.adopt], which asks the owner to attach the callback, since
-     [Domain_crossing] forbids attaching it from another domain. Not checked,
-     like [state], so it can be called from any domain, and it does not write
-     to the promise either. *)
+  (* [promise_owner_domain p] is the domain that owns [p], or [None] if [p] is
+     already resolved: a resolved promise has no owner. It is used by
+     {!Lwt_multicore.adopt} so that it can request the owner domain to attach a
+     callback. *)
   let promise_owner_domain p =
     let (Internal p) = to_internal_promise p in
     match read_underlying_state p with
-    | Pending callbacks -> Some (callbacks.owner.dom :> int)
+    | Pending callbacks -> Some callbacks.owner.dom
     | Fulfilled _ -> None
     | Rejected _ -> None
 end

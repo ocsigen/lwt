@@ -749,7 +749,7 @@ let adopt (p : 'a Lwt.t) : 'a Lwt.t =
   (* Already resolved, so owned by nobody and readable from anywhere. *)
   | None -> p
   | Some owner ->
-      if owner = (Domain.self () :> int)
+      if owner = Lwt_dls.self_token ()
       then
         (* Already ours: adopting it would only add a round trip, so it is
            returned unchanged. *)
@@ -757,7 +757,7 @@ let adopt (p : 'a Lwt.t) : 'a Lwt.t =
       else
         (* Canceling leaves [p] alone, since it is not ours: its callback stays
            on it until it is resolved, as with any [on_any]. *)
-        follow ~send:(post_to_domain owner) ~cancel:false (fun () -> p)
+        follow ~send:(post_to_domain (owner :> int)) ~cancel:false (fun () -> p)
 
 let call loop f =
   follow ~send:(post loop) ~cancel:true (fun () -> Lwt.apply f ())
