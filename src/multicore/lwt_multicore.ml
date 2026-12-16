@@ -1,8 +1,9 @@
 (* This file is part of Lwt, released under the MIT license. See LICENSE.md for
    details, or visit https://github.com/ocsigen/lwt/blob/master/LICENSE.md. *)
 
-(* This module is part of the Lwt packages, so it may use the per-domain layer,
-   and [Lwt.Private] to find the owner of a promise, for [adopt]. *)
+(* [Lwt_dls] and [Lwt.Private] are internal to the Lwt packages. This module
+   uses [Lwt_dls] for its per-domain values, and [Lwt.Private] to find the owner
+   of a promise in [adopt]. *)
 [@@@alert "-trespassing"]
 
 module Lwt_dls = Lwt_dls
@@ -10,56 +11,98 @@ module Private = Lwt.Private
 
 [@@@alert "+trespassing"]
 
-(* Multi-producer, single-consumer: any domain posts, the owning loop drains.
-   Saturn's queue is lock-free, and its [close] makes a post to a terminated
-   loop fail. *)
+(* Overview
+
+   Each domain that uses this module has a loop handle, of type [loop]. The
+   handle lets the other threads and domains hand work to the Lwt loop of the
+   domain.
+
+   - Posting: any thread of any domain can post a job to a loop. The job goes
+     into the inbox of the loop, a lock-free queue.
+   - Waking up: after pushing a job into the inbox, the poster sends the
+     notification of the loop, unless one is already pending (see [armed]).
+     The notification wakes up the loop.
+   - Draining: the handler of the notification runs the jobs of the inbox, on
+     the domain of the loop. We call this draining the inbox.
+   - Retiring: when its domain exits, the loop is retired. Its inbox is closed,
+     and the jobs left in it are abandoned. The loop of the main domain is
+     never retired.
+
+   Only plain data and closures cross domains. A promise is only used on the
+   domain that owns it. To resolve a promise of another domain, a thread posts
+   a job to the loop of that domain. *)
+
+(* [Inbox] is the queue of jobs posted to a loop, a lock-free queue from
+   Saturn. Any thread of any domain can push to it, and only the loop pops from
+   it. Once the loop is retired, the queue is closed, and a push raises
+   [Inbox.Closed]. *)
 module Inbox = Saturn.Single_consumer_queue
 
-(* What is posted to a loop: the work, and what to do if the loop is retired
-   before it runs. [abandon] gives back what [run] would have handed over, if
-   anything. *)
+(* A [job] is a piece of work posted to a loop.
+
+   The loop calls [run] when it drains its inbox. If the loop is retired before
+   running the job, it calls [abandon] instead. When [run] would hand a
+   resource over (a mutex, or an item of a channel), [abandon] gives the
+   resource back. *)
 type job = {run : unit -> unit; abandon : unit -> unit}
 
-(* A drain pushes a fresh [Mark (ref ())] into the inbox so it stops at what
-   was already queued. A mutable allocation cannot be hoisted or merged across
-   drains by the compiler. *)
+(* An [inbox_item] is a job, or a mark.
+
+   Each call of [drain] pushes a mark into the inbox, and stops when it pops
+   this mark (see [drain]). The mark is a new [unit ref], and [drain]
+   recognizes it by physical equality. The compiler never shares two
+   allocations of a mutable value, so two calls of [drain] always have distinct
+   marks. *)
 type inbox_item = Job of job | Mark of unit ref
 
-(* A promise of this loop that another loop follows: what to do if this loop
-   is retired first, and if the follower cancels. *)
+(* A [followed] record describes a promise that another loop, the follower,
+   waits for (see [follow]). [on_retire] tells the follower that the loop of
+   the promise is retired. [on_cancel] runs when the follower cancels. *)
 type followed = {on_retire : unit -> unit; on_cancel : unit -> unit}
 
 type loop =
-  { domain_id : int (* The domain of this loop, which owns its promises. *)
+  { domain_id : int
+    (* [domain_id] is the id of the domain of the loop. This domain owns the
+       promises of the loop. *)
   ; inbox : inbox_item Inbox.t
   ; armed : bool Atomic.t
-    (* Whether a wake-up has already been sent. Thanks to it, N posts before the
-       loop drains send one notification, instead of N notifications (each
-       through the process-wide table of notifiers) and N-1 empty drains. The
-       drain clears it before it pops, so that a later post sends a new one. *)
+    (* [armed] is [true] when a notification has been sent to wake up the loop,
+       and the loop has not started draining its inbox yet.
+
+       A post sends a notification only when it changes [armed] from [false]
+       to [true]. When many jobs are posted before the loop drains its inbox,
+       only the first post sends a notification. [drain] sets [armed] back to
+       [false] before it pops the first job, so that the next post sends a new
+       notification. *)
   ; notification : Lwt_unix.notification
-    (* Wakes this loop: a notification id names the channel of the domain that
-       created it, so sending it from anywhere wakes the right loop. *)
+    (* [notification] wakes up the loop. The domain of the loop created it, so
+       sending it wakes up this domain, whichever domain sends it. *)
   ; retired : bool Atomic.t
-    (* Set when the loop is retired, before its inbox is closed. *)
+    (* [retired] is [true] once the loop is retired. [retire_loop] sets it
+       before it closes the inbox. *)
   ; followed : (int, followed) Hashtbl.t
-    (* The promises of this loop that another loop follows, still pending and
-       not canceled. Touched only on this loop's domain. *)
+    (* [followed] holds the promises of this loop that other loops follow (see
+       [follow]). An entry stays until the promise is resolved, the follower
+       cancels, or the loop is retired. Only the domain of the loop accesses
+       this table. *)
   }
 
 exception Loop_retired
 
-(* Runs on the owning loop, from its notification handler, so the work runs on
-   the right domain with nothing held. [wake_again] sends a new wake-up to this
-   loop. *)
+(* [drain inbox armed ~wake_again] runs the jobs of [inbox]. [drain] is the
+   handler of the notification of the loop. It runs on the domain of the loop,
+   with no lock held. [wake_again] sends a new notification to the loop. *)
 let drain inbox armed ~wake_again =
   Atomic.set armed false;
-  (* A drain runs only what was in the inbox when it began. Work posted
-     meanwhile goes after this mark, to the next drain, so that I/O and timers
-     run in between. The post of that work has already sent the wake-up for
-     the next drain. The mark is a fresh ref for each drain: a mark left in
-     the inbox by a drain that an exception ended must not be taken for this
-     one. *)
+  (* [drain] only runs the jobs that were in the inbox when it started. The
+     jobs posted meanwhile come after [mark], and wait for the next call of
+     [drain], so that I/O and timers can run in between. [drain] sets [armed]
+     to [false] before it pushes [mark]. A post made after that sends the
+     notification for the next call, unless an earlier post already sent
+     it.
+
+     An exception may end [drain] before it pops [mark]. The next call of
+     [drain] skips this mark, since it differs from its own. *)
   let mark = ref () in
   (try Inbox.push inbox (Mark mark) with Inbox.Closed -> ());
   let rec go () =
@@ -67,8 +110,8 @@ let drain inbox armed ~wake_again =
     | Some (Mark r) when r == mark -> ()
     | Some (Mark _) -> go ()
     | Some (Job job) ->
-        (* As with an Lwt callback, the exception goes to
-           [Lwt.async_exception_hook] and the rest of the inbox is run. *)
+        (* As with an Lwt callback, an exception raised by a job goes to
+           [Lwt.async_exception_hook], and the drain goes on. *)
         (try job.run ()
          with exn when Lwt.Exception_filter.run exn ->
            !Lwt.async_exception_hook exn);
@@ -76,18 +119,21 @@ let drain inbox armed ~wake_again =
     | None -> ()
     | exception Inbox.Closed -> ()
   in
-  (* An exception that the filter lets through (by default, a runtime
-     exception), or one that the hook raises, ends the loop. The rest of the
-     inbox would then wait for a wake-up that this drain has already used. A
-     new one lets the next run of the loop take it. *)
+  (* Some exceptions end [drain], and the loop: those that
+     [Lwt.Exception_filter] lets through (by default, the runtime exceptions),
+     and those that [Lwt.async_exception_hook] raises. The jobs left in the
+     inbox would then wait for a notification that this call of [drain] has
+     already consumed. [wake_again] sends a new notification, so that [drain]
+     runs these jobs the next time the loop runs. *)
   try go ()
   with exn ->
     let bt = Printexc.get_raw_backtrace () in
     wake_again ();
     Printexc.raise_with_backtrace exn bt
 
-(* The loop is gone: each item it has not run is abandoned with its own
-   [abandon]. Runs on the retiring domain, and touches none of its promises. *)
+(* [abandon_all inbox] calls [abandon] on each job left in [inbox], instead of
+   [run]. [retire_loop] calls it on the domain of the loop. No [abandon]
+   function resolves a promise of the retired loop. *)
 let abandon_all inbox =
   let rec go () =
     match Inbox.pop_opt inbox with
@@ -100,9 +146,10 @@ let abandon_all inbox =
   in
   go ()
 
-(* After the push, and outside it: the notification is a system call, and the
-   work must be visible before the wake-up. Only the first post since the last
-   drain sends a notification. If it fails, the next post tries again. *)
+(* [arm armed notification] sets [armed] to [true] and sends [notification],
+   unless [armed] is already [true]. A post calls [arm] after pushing its job,
+   so that the loop sees the job when it wakes up. If sending fails, [arm] sets
+   [armed] back to [false], so that the next post tries again. *)
 let arm armed notification =
   if not (Atomic.exchange armed true)
   then (
@@ -118,12 +165,24 @@ let post loop job =
   (try Inbox.push loop.inbox (Job job) with Inbox.Closed -> raise Loop_retired);
   wake_up loop
 
-(* The loops by domain, for [adopt], which must reach the loop of a promise's
-   owner. Every loop registers when it starts (see below), and work for a
-   domain whose loop has not started yet waits for it. Domain ids are never
-   reused, so [Retired] is exact. An entry is never removed. For a retired
-   loop, it is a few words. For a domain that never runs a loop, it keeps all
-   the work posted to it. *)
+(* The registry maps a domain id to the state of the loop of this domain.
+   [adopt] uses it to post to the loop that owns a promise, from the domain id
+   of the promise.
+
+   - [Running l]: the domain has created its loop handle [l].
+   - [Waiting jobs]: the domain has not created its loop handle yet. The jobs
+     posted to it wait in the registry, newest first, and move to its inbox
+     when the handle is created.
+   - [Retired]: the loop is retired. Domain ids are never reused, so this
+     state is final.
+
+   A domain registers its loop when it creates its loop handle (see [register]
+   and [domain_loop]). [Lwt_main.run] creates the handle when it starts (see
+   the [Lwt_main.on_loop_start] hook below), if it does not exist yet.
+
+   An entry is never removed. The entry of a retired loop takes a few words.
+   The entry of a domain that never creates a loop handle keeps all the jobs
+   posted to it, and never runs them. *)
 type entry =
   | Running of loop
   | Waiting of job list (* Newest first. *)
@@ -132,11 +191,14 @@ type entry =
 let registry : (int, entry) Hashtbl.t = Hashtbl.create 8
 let registry_mutex = Mutex.create ()
 
-(* The lock is released even if [f] raises: the table may grow, which is a
-   large allocation. The other critical sections of this module allocate only
-   small blocks, and do not guard against an asynchronous exception, such as
-   [Out_of_memory] or [Break]: it would leave their lock taken. The decision is
-   taken under the lock, and acted on after it. *)
+(* [with_registry f] runs [f] with [registry_mutex] held, and releases the mutex
+   even if [f] raises. [f] may grow the table, a large allocation that may
+   raise [Out_of_memory]. The other critical sections of this module only
+   allocate small blocks, and do not protect against asynchronous exceptions
+   such as [Out_of_memory] or [Break].
+
+   The callers of [with_registry] make [f] return a decision, and act on it
+   once the lock is released. *)
 let with_registry f =
   Mutex.lock registry_mutex;
   match f () with
@@ -148,12 +210,15 @@ let with_registry f =
       Mutex.unlock registry_mutex;
       Printexc.raise_with_backtrace exn bt
 
-(* Runs on the loop's own domain, normally once: [Running existing] is found
-   only if two threads of the domain created the handle at the same time, in
-   which case we keep [existing] rather than replacing it. The work that was
-   waiting for the loop goes into its inbox oldest first, under the lock, so
-   that work posted once the loop is [Running] comes after it. Only the wake-up
-   is outside. *)
+(* [register l] adds the loop [l] to the registry. It runs on the domain of
+   [l], normally once. When two threads of the domain create the loop handle at
+   the same time, the second one finds [Running existing], and [register] keeps
+   [existing].
+
+   The jobs waiting for the loop move to its inbox, oldest first. This happens
+   with the lock held, so that these jobs come before the jobs posted once the
+   loop is [Running]. Only the notification is sent after the lock is
+   released. *)
 let register l =
   let outcome =
     with_registry (fun () ->
@@ -161,7 +226,7 @@ let register l =
       | Some Retired -> `Retired
       | Some (Running existing) -> `Existing existing
       | Some (Waiting jobs) ->
-          (* The inbox is new, so not closed. *)
+          (* The inbox is new, so [Inbox.push] cannot raise [Inbox.Closed]. *)
           List.iter (fun job -> Inbox.push l.inbox (Job job)) (List.rev jobs);
           Hashtbl.replace registry l.domain_id (Running l);
           `Registered true
@@ -178,9 +243,9 @@ let register l =
 let retire domain_id =
   with_registry (fun () -> Hashtbl.replace registry domain_id Retired)
 
-(* Posts [job] to the loop of domain [domain_id], or keeps it until that loop
-   starts.
-   @raise Loop_retired if that loop is retired. *)
+(* [post_to_domain domain_id job] posts [job] to the loop of domain
+   [domain_id]. If this loop has not started yet, [job] waits in the registry.
+   @raise Loop_retired if this loop is retired. *)
 let post_to_domain domain_id job =
   match
     with_registry (fun () ->
@@ -198,8 +263,10 @@ let post_to_domain domain_id job =
   | `Retired -> raise Loop_retired
   | `Kept -> ()
 
-(* The promises this loop follows for others are still pending, and the loop is
-   retired, so nobody will resolve them: their followers are told. *)
+(* [give_up_followed l] runs once [l] is retired. The loop [l] may never run
+   again, and its followed promises may stay pending forever. [give_up_followed]
+   empties the [followed] table of [l], and tells each follower to reject its
+   promise with [Loop_retired]. *)
 let give_up_followed l =
   let pending = Hashtbl.fold (fun _ f acc -> f :: acc) l.followed [] in
   Hashtbl.reset l.followed;
@@ -207,11 +274,12 @@ let give_up_followed l =
     (fun f -> try f.on_retire () with exn -> !Lwt.async_exception_hook exn)
     pending
 
-(* Runs when the loop is retired, after its exit hooks, which may still need
-   the inbox. Closing the inbox makes a later [Loop.post] fail instead of
-   dropping work. The work left in it is abandoned, the followers of pending
-   promises are told, the domain is marked retired in the registry, and the
-   notification is removed. *)
+(* [retire_loop l] runs when the domain of [l] exits (see
+   [Lwt_unix.at_loop_exit]). It runs after the exit hooks of [Lwt_main],
+   because the exit hooks may still post jobs to the inbox.
+
+   [retire_loop] closes the inbox, so that a later [Loop.post] raises
+   [Loop_retired] instead of losing its job. *)
 let retire_loop l =
   Atomic.set l.retired true;
   Inbox.close l.inbox;
@@ -220,13 +288,14 @@ let retire_loop l =
   retire l.domain_id;
   Lwt_unix.stop_notification l.notification
 
-(* The loop of the main domain, once made: [Lwt_unix.fork] runs with a single
-   domain, so this is the only loop a child of a fork can have. *)
+(* [main_loop] is the loop of the main domain, once it is created. The
+   [on_fork_child] hook below uses it. [Lwt_unix.fork] fails once a domain has
+   been spawned, so the child of a fork has no other loop. *)
 let main_loop : loop option Atomic.t = Atomic.make None
 
 let domain_loop : loop Lwt_dls.t =
   Lwt_dls.new_key (fun () ->
-    (* After the retirement, a loop could not be woken. *)
+    (* Once the domain has exited, nothing could wake up a new loop. *)
     if (Lwt_unix.notification_channel_closed [@alert "-trespassing"]) ()
     then raise Loop_retired;
     let domain_id = (Domain.self () :> int) in
@@ -264,17 +333,22 @@ let self () =
   if Atomic.get l.retired then raise Loop_retired;
   l
 
-(* Every loop of a program that links this module registers when it starts, so
-   that [adopt] needs no setup. Programs that do not link it pay nothing. *)
+(* The hook below makes every [Lwt_main.run] create the loop handle of its
+   domain, which registers the loop. [adopt] then needs no setup. A program
+   that does not link this module pays nothing. *)
 let () =
   (Lwt_main.on_loop_start [@alert "-trespassing"]) (fun () ->
-    (* A loop run after the retirement, by a [Domain.at_exit] callback, still
-       runs. It just cannot be reached from other domains. *)
+    (* A [Domain.at_exit] callback may run the loop after its retirement. The
+       loop then runs, but other domains cannot post to it. *)
     try ignore (self ()) with Loop_retired -> ())
 
-(* A child of a fork lost the wake-up that was pending in the parent, if any.
-   The work in its inbox is a copy of the parent's, and runs in the child too,
-   which keeps the memory of the child consistent. *)
+(* The child of a fork drops the notifications that were pending in the
+   parent, so it may have lost the notification of its loop. When [armed] is
+   [true], the child sends the notification again.
+
+   The inbox of the child is a copy of the inbox of the parent. The child runs
+   these jobs too, since its memory is a copy of the memory of the parent, in
+   which these jobs have not run yet. *)
 let () =
   (Lwt_unix.on_fork_child [@alert "-trespassing"]) (fun () ->
     match Atomic.get main_loop with
@@ -282,7 +356,8 @@ let () =
         Lwt_unix.send_notification l.notification
     | Some _ | None -> ())
 
-(* [Loop.post] hands nothing over, so there is nothing to give back. *)
+(* [post_work] implements [Loop.post]. Its job hands no resource over, so
+   [abandon] has nothing to give back. *)
 let post_work loop f = post loop {run = f; abandon = ignore}
 
 (* +-----------------------------------------------------------------+
