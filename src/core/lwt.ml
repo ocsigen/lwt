@@ -626,12 +626,13 @@ end = struct
         p''
 
   (* [read_underlying_state p] returns the state of [p]'s underlying promise,
-     without shortening the chain of proxies and reading [p.state] only once at
-     each step. It is for functions that may read a promise of another domain,
-     such as [Lwt.state] and [Private.promise_owner_domain]: they must not
-     write to [p], and must not re-read [p.state] after checking that it is not
-     a [Proxy] (another domain could turn [p] into a [Proxy] in between, which
-     would break the [underlying] GADT invariant). *)
+     without shortening the chain of proxies.
+
+     It is called by functions that may read a promise of another domain
+     ([Lwt.state] and [Private.promise_owner_domain]). In order to work across
+     domains, it must not write to [p] (no proxy shortening), and it must read
+     the [state] field of each promise only once (another domain can change
+     that state into a [Proxy] at any time). *)
   let rec read_underlying_state : type u c.
     ('a, u, c) promise -> ('a, underlying, c) state
     =
