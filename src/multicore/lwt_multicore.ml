@@ -364,33 +364,50 @@ let post_work loop f = post loop {run = f; abandon = ignore}
    | A value several loops can wait for                              |
    +-----------------------------------------------------------------+ *)
 
-(* The invariant of this module: a waiter's promise is only used on its own
-   domain. It is stored as data, and resolved by work posted to its loop. A
-   critical section does a bounded amount of work, except reversing a list or
-   compacting a queue of waiters. It performs no Lwt operation and no system
-   call. *)
+(* Waiters
+
+   The shared primitives below ([Ivar], [Mutex], [Semaphore], [Condition],
+   [Channel] and [Workers]) keep their state under a lock, and keep the loops
+   that wait for them in queues of waiters.
+
+   A waiter holds a promise of the loop that waits, with what is needed to
+   resolve it. The promise is only used on the domain of its loop: another
+   domain resolves it by posting a job to this loop (see [wake_with]). Serving
+   a waiter means choosing it to receive a resource or a value, and then
+   resolving its promise.
+
+   A critical section of these primitives does a bounded amount of work,
+   except reversing a list, compacting a queue of waiters, or removing a
+   refused job in [Workers]. It performs no Lwt operation. Its only system
+   calls are on the condition variable of [Workers]. *)
 
 type 'a waiter =
   { w_loop : loop
   ; w_thread : int
-    (* The system thread that created the waiter. Another thread of the same
-       domain must post to the loop even if no loop is running yet, since the
-       creator may be about to enter [Lwt_main.run]. *)
+    (* [w_thread] is the id of the system thread that created the waiter. Only
+       this thread may resolve the promise of the waiter directly. Another
+       thread of the same domain posts to the loop, even when no loop is
+       running: the creator may be about to call [Lwt_main.run]. *)
   ; w_promise : 'a Lwt.t
   ; w_resolver : 'a Lwt.u
   ; mutable w_withdrawn : bool
-    (* Set when the waiter's promise is canceled; see [waiters] below. *)
+    (* [w_withdrawn] is [true] once the promise is canceled and the waiter is
+       withdrawn from its queue (see [waiters]). The lock of the queue protects
+       it. *)
   ; mutable w_epoch : int
-    (* The epoch of the queue when the waiter entered it, or -1 before that
-       and once it is served; see [waiters] below. Under the queue's lock, like
-       the flag. *)
+    (* [w_epoch] is the epoch of the queue when the waiter entered it, or -1
+       before it enters the queue and once [waiters_pop] removes it (see
+       [waiters]). The lock of the queue protects it. *)
   ; w_state : int Atomic.t
-    (* Who has the waiter: see [wake_with]. One of the four constants
-       below. *)
+    (* [w_state] is one of [waiting], [canceled], [served] and [settled]. It
+       decides the race between serving and canceling the waiter (see
+       [wake_with]). *)
   ; mutable w_give_back : unit -> unit
-    (* How to hand back what the waiter was served, should it be canceled before
-       it takes it. Written by the server before it marks the waiter served, so
-       whoever sees it served sees this too. *)
+    (* [w_give_back] gives back what was served to the waiter. [cancel_waiter]
+       calls it when the promise of the waiter is canceled after the waiter
+       was served, and before the promise is resolved. The server writes
+       [w_give_back] before it sets [w_state] to [served]. A thread that sees
+       [served] then also sees [w_give_back]. *)
   }
 
 let waiting = 0
@@ -399,11 +416,12 @@ let served = 2
 let settled = 3
 let no_give_back () = ()
 
-(* Always built outside the lock: making a promise is an Lwt operation, and
-   [self ()] may create the handle of the loop, which makes a notification and
-   takes the lock of the registry.
-   @raise Loop_retired if the loop of the calling domain is retired: nobody
-   could wake the waiter. *)
+(* [new_waiter ()] creates a waiter for the loop of the calling domain. It is
+   always called with no lock held: creating a promise is an Lwt operation, and
+   [self ()] may create the loop handle, which creates a notification and takes
+   the lock of the registry.
+   @raise Loop_retired if the loop of the calling domain is retired, since
+   nobody could resolve the promise of the waiter. *)
 let new_waiter () =
   let w_loop = self () in
   let promise, resolver = Lwt.task () in
@@ -416,32 +434,40 @@ let new_waiter () =
   ; w_state = Atomic.make waiting
   ; w_give_back = no_give_back }
 
-(* Runs [attempt] with a new waiter, or rejects if the calling loop is
-   retired. *)
 let with_new_waiter attempt =
   match new_waiter () with
   | w -> attempt (Some w)
   | exception (Loop_retired as exn) -> Lwt.fail exn
 
-(* Serving a waiter, and the race with its cancellation. The server chooses [w]
-   under the lock and wakes it outside, and [w]'s domain may cancel it at any
-   point. Compare-and-set on [w_state] decides who has the resource, as in Eio:
+(* [wake_with w ~resolve ~on_dead] serves the waiter [w]: [resolve] resolves
+   the promise of [w], on the loop of [w]. If [w] cannot take what it is
+   served, [on_dead] hands it on, for instance to the next waiter. [on_dead]
+   may run on any domain.
 
-   - the server moves [w] from [waiting] to [served]; if [w] was canceled
-     first, the server hands the resource on ([on_dead]);
-   - the cancellation moves [w] from [waiting] to [canceled]; if [w] was
-     served, it moves it to [settled] and gives the resource back
-     ([w_give_back]);
-   - the posted wake-up, the retirement of its loop and a refused post move
-     [w] from [served] to [settled], and only the one that does it delivers or
-     gives back. The wake-up gives back too if the promise is no longer
-     pending: [Lwt.cancel] rejects all the promises it reaches before it runs
-     their callbacks, so the release of a holder canceled with [w] can serve
-     [w] before the cancellation of [w] runs.
+   The server chooses [w] with the lock held, and calls [wake_with] once the
+   lock is released. The domain of [w] may cancel [w] at any time. [w_state]
+   decides who gets the resource, by compare-and-set, as in Eio:
 
-   Unlike in Eio, a canceled waiter does not keep what it was served: its
-   promise is rejected, so nobody would release it. [on_dead] runs wherever the
-   race is decided, so it must work from any domain. *)
+   - [wake_with] moves [w] from [waiting] to [served]. If [w] is already
+     [canceled], [wake_with] calls [on_dead] instead.
+   - [cancel_waiter] moves [w] from [waiting] to [canceled]. If [w] is
+     already [served], it moves [w] to [settled] and calls [w_give_back].
+   - [deliver] moves [w] from [served] to [settled], and resolves the promise
+     of [w]. It runs at once, or as a job posted to the loop of [w].
+   - [give_back] moves [w] from [served] to [settled], and calls [on_dead]. It
+     runs when the loop of [w] is retired before it runs [deliver], or when
+     the post to this loop fails.
+   Only the function that moves [w] to [settled] delivers the resource or
+   gives it back.
+
+   [deliver] also gives the resource back when the promise of [w] is no
+   longer pending. This happens when [Lwt.cancel] cancels [w] together with
+   the holder of the resource. [Lwt.cancel] rejects all the promises it
+   reaches before it runs their callbacks. The holder can then release the
+   resource and serve [w] before the cancellation callback of [w] runs.
+
+   Unlike in Eio, a canceled waiter does not keep what it was served. Its
+   promise is rejected, so nobody would ever release the resource. *)
 let wake_with w ~resolve ~on_dead =
   w.w_give_back <- on_dead;
   if not (Atomic.compare_and_set w.w_state waiting served)
@@ -454,10 +480,10 @@ let wake_with w ~resolve ~on_dead =
     and give_back () =
       if Atomic.compare_and_set w.w_state served settled then on_dead ()
     in
-    (* Resolved at once only on the waiter's loop, by the thread that created
-       it (and only if no other thread is currently running the loop). Another
-       thread of the domain posts to the loop, which wakes it even if
-       [Lwt_main.run] starts concurrently. *)
+    (* [wake_with] resolves the promise at once only on the domain of [w], on
+       the thread that created [w], and only if no other thread is running the
+       loop. Any other thread posts to the loop. The post wakes the loop up
+       even if [Lwt_main.run] starts at the same time. *)
     if
       (not (Atomic.get w.w_loop.retired))
       && w.w_loop.domain_id = (Domain.self () :> int)
@@ -465,10 +491,10 @@ let wake_with w ~resolve ~on_dead =
       && (Lwt_main.running_on_same_thread_as_loop [@alert "-trespassing"]) ()
     then deliver ()
     else
-      (* If the loop is retired before the wake-up runs, the resource had been
-         handed to a waiter that will never take it, and goes back. A waiter of
-         a loop already retired goes this way too, even on its own domain,
-         where no loop runs any more: the post fails. *)
+      (* If the loop is retired before running the job, [give_back] returns
+         the resource, which [w] will never take. When the loop is already
+         retired, the post fails and [give_back] runs at once, even on the
+         domain of [w]. *)
       try post w.w_loop {run = deliver; abandon = give_back}
       with Loop_retired -> give_back ()
   end
@@ -476,8 +502,9 @@ let wake_with w ~resolve ~on_dead =
 let wake w v ~on_dead =
   wake_with w ~resolve:(fun r -> Lwt.wakeup_later r v) ~on_dead
 
-(* The other half of the race, run by the waiter's promise when it is canceled,
-   on its own domain. [withdraw] takes [w] out of its queue, under the lock. *)
+(* [cancel_waiter w ~withdraw] is the other half of the race (see [wake_with]).
+   It runs when the promise of [w] is canceled, on the domain of [w].
+   [withdraw] takes the lock of the queue of [w], and withdraws [w] from it. *)
 let cancel_waiter w ~withdraw =
   if Atomic.compare_and_set w.w_state waiting canceled
   then withdraw ()
@@ -487,10 +514,10 @@ let cancel_waiter w ~withdraw =
 let on_cancel_withdraw w ~withdraw =
   Lwt.on_cancel w.w_promise (fun () -> cancel_waiter w ~withdraw)
 
-(* Applies [f] to each element, even if it raises for one of them. The first
-   exception is raised again at the end. For the loops that wake several
-   waiters, already taken out of their queue: one left out would never be
-   woken. *)
+(* [iter_all f l] applies [f] to each element of [l], even if [f] raises for
+   some of them. It raises the first exception again at the end. It is used to
+   wake up several waiters that are already out of their queue: a waiter that
+   was skipped would never be woken up. *)
 let iter_all f l =
   let failure = ref None in
   List.iter
@@ -502,7 +529,9 @@ let iter_all f l =
     l;
   Option.iter (fun (exn, bt) -> Printexc.raise_with_backtrace exn bt) !failure
 
-(* A first-in, first-out queue kept as a pair of lists. *)
+(* An ['a queue] is a first-in, first-out queue, kept as two lists: [front]
+   holds the first elements in order, and [back] holds the last elements in
+   reverse order. *)
 type 'a queue = {mutable front : 'a list; mutable back : 'a list}
 
 let queue_create () = {front = []; back = []}
@@ -522,8 +551,9 @@ let rec queue_pop q =
         q.back <- [];
         queue_pop q)
 
-(* Empties the queue in constant time, handing the two lists to the caller, who
-   assembles them outside the lock. *)
+(* [queue_take_all q] empties [q] in constant time. It returns the two lists of
+   [q], which the caller assembles with [queue_assemble] once the lock is
+   released. *)
 let queue_take_all q =
   let front = q.front and back = q.back in
   q.front <- [];
@@ -532,7 +562,9 @@ let queue_take_all q =
 
 let queue_assemble (front, back) = front @ List.rev back
 
-(* Removes [x], found by physical equality, if it is in the queue. Linear. *)
+(* [queue_remove q x] removes [x] from [q]. It returns [true] if [x] was in
+   [q], and [false] otherwise. It compares elements by physical equality, and
+   takes linear time. *)
 let queue_remove q x =
   let rec remove acc = function
     | [] -> None
@@ -552,15 +584,23 @@ let queue_remove q x =
         true
     | None -> false)
 
-(* A queue of waiters with lazy cancellation: a canceled waiter is only
-   marked, so that withdrawing is O(1), and it is skipped when the queue is
-   emptied or served. Marked waiters are compacted away once they outnumber the
-   live ones.
+(* [waiters] is a queue of waiters with lazy cancellation.
 
-   A waiter canceled after it left the queue, served alone or taken with all
-   the others, must leave the counts alone. So each waiter records the [epoch]
-   of the queue it entered, taking them all starts a new epoch, and serving a
-   waiter marks it: a waiter is in the queue when the two agree. *)
+   Withdrawing a canceled waiter only sets its [w_withdrawn] flag, so that
+   withdrawing takes constant time. [waiters_pop] and [waiters_assemble] skip
+   the withdrawn waiters. When there are more than 8 withdrawn waiters, and
+   more withdrawn waiters than live waiters, [waiters_withdraw] removes the
+   withdrawn waiters from the queue.
+
+   [live] and [withdrawn] count the waiters of each kind in the queue. A waiter
+   canceled after it left the queue must not change these counts. A waiter
+   leaves the queue in two ways: [waiters_pop] removes it alone, or
+   [waiters_take_all] takes it with all the others. [epoch] tells whether a
+   waiter is still in the queue:
+   - each waiter records in [w_epoch] the [epoch] of the queue it enters;
+   - [waiters_take_all] starts a new epoch;
+   - [waiters_pop] sets the [w_epoch] of the waiter it removes to -1.
+   A waiter is in the queue when its [w_epoch] is the [epoch] of the queue. *)
 type 'a waiters =
   { wq : 'a waiter queue
   ; mutable live : int
@@ -601,9 +641,11 @@ let waiters_withdraw ws w =
     end
   end
 
-(* Empties the queue in constant time; the withdrawn waiters are dropped by
-   [waiters_assemble], outside the lock, which is safe because nothing writes
-   their flag once the epoch has moved on. *)
+(* [waiters_take_all ws] empties [ws] in constant time. [waiters_assemble]
+   drops the withdrawn waiters later, once the lock is released.
+   [waiters_assemble] can read the [w_withdrawn] flag of these waiters without
+   the lock: once the epoch has changed, [waiters_withdraw] no longer writes
+   this flag. *)
 let waiters_take_all ws =
   let taken = queue_take_all ws.wq in
   ws.live <- 0;
@@ -639,9 +681,8 @@ module Ivar = struct
     in
     Mutex.unlock t.mutex; outcome
 
+  (* [wake_all] skips a waiter whose loop is retired (see [wake_with]). *)
   let wake_all waiters result =
-    (* A waiter of this loop is resolved on this loop with [Lwt.wakeup_later].
-       A waiter whose loop has gone is skipped. *)
     let resolve r =
       match result with
       | Ok v -> Lwt.wakeup_later r v
@@ -649,8 +690,9 @@ module Ivar = struct
     in
     iter_all (fun w -> wake_with w ~resolve ~on_dead:no_give_back) waiters
 
-  (* Settles [t], or reports that it was settled already. Returns the waiters to
-     wake, so that the waking is done by the caller, outside the lock. *)
+  (* [settle t state] sets the state of [t] to [state] if [t] is pending, and
+     returns the waiters to wake up. The caller wakes them up once the lock is
+     released. If [t] is already settled, [settle] returns [None]. *)
   let settle t state =
     Mutex.lock t.mutex;
     match t.state with
@@ -683,8 +725,9 @@ module Ivar = struct
     Mutex.unlock t.mutex
 
   let await t =
-    (* A settled value is answered at once, with nothing allocated beyond the
-       promise; a waiter is made only for a pending one. *)
+    (* When [t] is already settled, [await] returns at once, and allocates
+       nothing but the promise. It only creates a waiter when [t] is
+       pending. *)
     let rec attempt waiter =
       Mutex.lock t.mutex;
       match t.state, waiter with
@@ -694,23 +737,28 @@ module Ivar = struct
       | Pending, Some w ->
           waiters_push t.waiters w;
           Mutex.unlock t.mutex;
-          (* Canceling the local promise withdraws this loop's interest and
-             leaves [t] and the other waiters alone. *)
+          (* Canceling the promise only withdraws this waiter. It does not
+             affect [t] and its other waiters. *)
           on_cancel_withdraw w ~withdraw:(fun () -> withdraw t w);
           w.w_promise
     in
     attempt None
 end
 
-(* Waits until a domain's loop has finished (announced through [done_]), then
-   joins its domain from a system thread so that the calling loop keeps running
-   and [Lwt_preemptive] threads are not held while the domain is still busy.
-   If canceled while waiting, fails without joining: a later call joins it.
+(* [await_and_join done_ domain] waits for [done_], which is settled when the
+   work of [domain] has ended. It then joins [domain] in an [Lwt_preemptive]
+   thread, so that the calling loop keeps running during the join. Since
+   [await_and_join] first waits for [done_], the thread is only busy while the
+   domain terminates. If [done_] is rejected, [await_and_join] joins [domain],
+   and then fails with the exception of [done_].
 
-   Called on the domain that it waits for, by a loop or a service that stops
-   itself, it does not join: [done_] is resolved there once the loop has ended,
-   and a thread of that domain that joined it would keep it from terminating.
-   A later call from another domain joins it. *)
+   If the wait is canceled, [await_and_join] fails without joining. A later
+   call joins the domain.
+
+   A loop or a service that stops itself calls [await_and_join] on its own
+   domain. [await_and_join] does not join then: a thread of the domain that
+   joined the domain would keep it from terminating. A later call from another
+   domain joins it. *)
 let await_and_join done_ domain =
   let join () =
     if Domain.get_id domain = Domain.self ()
