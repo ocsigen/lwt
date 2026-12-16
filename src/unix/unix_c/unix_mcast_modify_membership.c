@@ -16,8 +16,8 @@
 #include "unix_mcast_utils.h"
 
 /* Keep this in sync with the type Lwt_unix.mcast_action */
-#define VAL_MCAST_ACTION_ADD (Val_int(0))
-#define VAL_MCAST_ACTION_DROP (Val_int(1))
+#define LWT_MCAST_ACTION_ADD 0
+#define LWT_MCAST_ACTION_DROP 1
 
 CAMLprim value lwt_unix_mcast_modify_membership(value fd, value v_action,
                                                 value if_addr, value group_addr)
@@ -43,8 +43,8 @@ CAMLprim value lwt_unix_mcast_modify_membership(value fd, value v_action,
             memcpy(&mreq.imr_multiaddr, &GET_INET_ADDR(group_addr), 4);
             memcpy(&mreq.imr_interface, &GET_INET_ADDR(if_addr), 4);
 
-            switch (v_action) {
-                case VAL_MCAST_ACTION_ADD:
+            switch (Int_val(v_action)) {
+                case LWT_MCAST_ACTION_ADD:
                     optname = IP_ADD_MEMBERSHIP;
                     break;
 
