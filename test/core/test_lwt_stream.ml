@@ -142,6 +142,58 @@ let suite =
         let acc = acc && state (push#push 8) = Fail Lwt_stream.Closed in
         let acc = acc && state (Lwt_stream.to_list stream) = Return [3; 4; 7] in
         return acc)
+    ; test "create_bounded: a canceled push does not enter the stream"
+        (fun () ->
+           (* A promise [a] is canceled together with a blocked push. An
+              on_cancel callback of [a] frees a place: it reads the stream, or
+              makes it bigger. The push was canceled, so its element must not
+              take the freed place, and the next push must not block. Today the
+              [a; p] order does not show the bug, since cancel runs the
+              callbacks in reverse order. It guards against a change of that
+              order. *)
+           let freed_by_on_cancel free left order =
+             let stream, push = Lwt_stream.create_bounded 1 in
+             ignore (push#push 1);
+             let pusher = push#push 2 in
+             let a, _ = Lwt.task () in
+             Lwt.on_cancel a (fun () -> free stream push);
+             Lwt.cancel (Lwt.join (order pusher a));
+             Lwt_stream.get_available stream = left
+             && state (push#push 3) = Return ()
+           in
+           let read stream _ = ignore (Lwt_stream.get stream) in
+           let resize _ push = push#resize 2 in
+           let in_both_orders f =
+             f (fun p a -> [p; a]) && f (fun p a -> [a; p])
+           in
+           return
+             (in_both_orders (freed_by_on_cancel read [])
+             && in_both_orders (freed_by_on_cancel resize [1])))
+    ; test "create_bounded: a timeout on a producer and a consumer" (fun () ->
+        (* A timeout cancels a producer blocked on a full stream and a
+           consumer that reads what is left when it stops. The consumer must
+           not get the element of the canceled producer, in either order. *)
+        let read_after_timeout order =
+          let stream, push = Lwt_stream.create_bounded 1 in
+          ignore (push#push 1);
+          let producer = push#push 2 in
+          let work, _ = Lwt.task () in
+          let left = ref [] in
+          let consumer =
+            Lwt.finalize
+              (fun () -> work)
+              (fun () ->
+                 left := Lwt_stream.get_available stream;
+                 return ())
+          in
+          let timeout, fire = Lwt.task () in
+          let jobs = Lwt.pick [timeout; Lwt.join (order producer consumer)] in
+          Lwt.wakeup fire ();
+          state jobs = Return () && !left = [1]
+        in
+        return
+          (read_after_timeout (fun p c -> [p; c])
+          && read_after_timeout (fun p c -> [c; p])))
     ; test "create_bounded close" (fun () ->
         let stream, push = Lwt_stream.create_bounded 1 in
         let acc = true in
