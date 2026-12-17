@@ -1478,14 +1478,8 @@ end = struct
           canceled_result;
         run_canceled_callbacks sched rest
 
-  (* A promise made by [add_task_r] or [add_task_l] leaves its sequence when it
-     is canceled. [cancel] takes it out as soon as it sets the state, before
-     running any callback: a cancel callback, of this promise or of another one
-     canceled by the same call, could otherwise find it there, still waiting,
-     and resolve it in vain (an [Lwt_mutex.unlock] would hand it the mutex). The
-     cancel callback that removes it again later does nothing. In constant
-     stack, as [run_cancel_callbacks]: the tree can be deep. *)
   let remove_sequence_nodes fs =
+    (* note: keep this constant stack depth, the callback tree can be deep *)
     let rec iter_callback_list fs rest =
       match fs with
       | Cancel_callback_list_empty | Cancel_callback_list_callback _ ->
@@ -1538,6 +1532,8 @@ end = struct
                   set_promise_state p canceled_result
                 in
                 ignore p;
+                (* remove_sequence_node callbacks immediately. Any later
+                   and a cancel callback could find it and try to resolve it. *)
                 remove_sequence_nodes callbacks.cancel_callbacks;
                 Packed callbacks :: callbacks_accumulator
             | Propagate_cancel_to_one p' ->
