@@ -168,7 +168,12 @@ let drain () =
   end
 
 let () = drain_exit_hooks := drain
-let () = at_exit drain
+
+(* [drain] can run a callback that raises or calls [exit]. The runtime then runs
+   the [at_exit] functions again, except those already started: registering
+   again lets the remaining hooks run. *)
+let rec drain_at_exit () = at_exit drain_at_exit; drain ()
+let () = at_exit drain_at_exit
 let at_exit f = ignore (Lwt_sequence.add_l f (exit_hooks ()))
 
 module type Hooks = sig

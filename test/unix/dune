@@ -39,7 +39,8 @@
    domain_gc
    domain_soak
    domain_exit_main
-   domain_emfile)))
+   domain_emfile
+   exit_nested)))
 
 ; The main domain's exit hooks can still run jobs. The test passes if the
 ; program exits. Builds everywhere, since it needs no second domain.
@@ -400,3 +401,11 @@
  (enabled_if
   (<> %{os_type} "Win32"))
  (libraries lwt.unix))
+
+; A program that stops inside nested callbacks still runs its exit hooks.
+
+(test
+ (name exit_nested)
+ (package lwt)
+ (modules exit_nested)
+ (libraries lwt.unix threads))
