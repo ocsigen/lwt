@@ -81,19 +81,19 @@ let put mvar v =
       Lwt.on_cancel res (fun _ -> Lwt_sequence.remove node);
       res
 
-(* A writer whose [put] was canceled may still be in the queue: a callback
-   run by the same [Lwt.cancel] before the one that removes it, for example
-   one that takes the value of the mvar, finds it there. Its value must not
-   enter the mvar, so it is skipped. *)
 let rec next_writer mvar =
   match Lwt_sequence.take_opt_l mvar.writers with
   | Some (v', res, w) ->
+      (* if the writer is not pending, don't use its value. this can happen
+         when a writer is cancelled and one of its cancel callback consumes
+         the mvar. *)
       if Lwt.is_sleeping res
       then begin
         mvar.mvar_contents <- Some v';
         Lwt.wakeup_later w ()
       end
-      else next_writer mvar
+      else
+        next_writer mvar
   | None -> mvar.mvar_contents <- None
 
 let take_available_unchecked mvar =
