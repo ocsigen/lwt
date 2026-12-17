@@ -526,7 +526,9 @@ module Main_internal_types = struct
          [Cancel_callback_list_remove_sequence_node node], which is the same as
          [Cancel_callback_list_callback (_, (fun _ ->
            Lwt_sequence.remove node))].
-         This was probably done to avoid a closure allocation.
+         This was probably done to avoid a closure allocation. It also lets
+         [cancel] recognize these nodes and remove them before it runs any
+         callback: see [remove_sequence_nodes].
 
      - The [cleanups_deferred] field is explained in module
        [Pending_callbacks]. *)
@@ -1476,6 +1478,21 @@ end = struct
           canceled_result;
         run_canceled_callbacks sched rest
 
+  let remove_sequence_nodes fs =
+    (* note: keep this constant stack depth, the callback tree can be deep *)
+    let rec iter_callback_list fs rest =
+      match fs with
+      | Cancel_callback_list_empty | Cancel_callback_list_callback _ ->
+          iter_list rest
+      | Cancel_callback_list_remove_sequence_node node ->
+          Lwt_sequence.remove node; iter_list rest
+      | Cancel_callback_list_concat (fs, fs') ->
+          iter_callback_list fs (fs' :: rest)
+    and iter_list rest =
+      match rest with [] -> () | fs :: rest -> iter_callback_list fs rest
+    in
+    iter_callback_list fs []
+
   (* Note that this function deviates from the "ideal" callback deferral
      behavior: it runs callbacks directly on the current stack. It should
      therefore be possible to cause a stack overflow using this function. *)
@@ -1515,6 +1532,9 @@ end = struct
                   set_promise_state p canceled_result
                 in
                 ignore p;
+                (* remove_sequence_node callbacks immediately. Any later
+                   and a cancel callback could find it and try to resolve it. *)
+                remove_sequence_nodes callbacks.cancel_callbacks;
                 Packed callbacks :: callbacks_accumulator
             | Propagate_cancel_to_one p' ->
                 cancel_and_collect_callbacks sched callbacks_accumulator p'

@@ -77,4 +77,51 @@ let suite =
          * https://github.com/ocsigen/lwt/pull/261
          *)
         Lwt.wakeup_later wake_top_level_waiter ();
-        while_waking) ]
+        while_waking)
+    ; test "a canceled waiter is not handed the mutex by an on_cancel callback"
+        (fun () ->
+           (* The mutex is unlocked by an on_cancel callback: of a promise
+              canceled along with the waiter, in either order, or of the waiter
+              itself. The waiter must have left the queue by then, or it is
+              handed the mutex it can no longer take, and the mutex stays
+              locked. *)
+           let unlocked_by_on_cancel cancel_with =
+             let mutex = Lwt_mutex.create () in
+             Lwt_mutex.lock mutex >|= fun () ->
+             let waiter = Lwt_mutex.lock mutex in
+             cancel_with waiter (fun () -> Lwt_mutex.unlock mutex);
+             not (Lwt_mutex.is_locked mutex)
+           in
+           let with_another order waiter unlock =
+             let a, _ = Lwt.task () in
+             Lwt.on_cancel a unlock;
+             Lwt.cancel (Lwt.join (order waiter a))
+           in
+           let by_itself waiter unlock =
+             Lwt.on_cancel waiter unlock;
+             Lwt.cancel waiter
+           in
+           unlocked_by_on_cancel (with_another (fun w a -> [w; a]))
+           >>= fun first ->
+           unlocked_by_on_cancel (with_another (fun w a -> [a; w]))
+           >>= fun second ->
+           unlocked_by_on_cancel by_itself >|= fun itself ->
+           first && second && itself)
+    ; test "a timeout on two with_lock jobs leaves the mutex free" (fun () ->
+        (* A timeout cancels a job that holds the mutex and a job that waits
+           for it. The finalizer of the holder unlocks the mutex during the
+           cancel. The mutex must then be free, in either order. *)
+        let free_after_timeout order =
+          let mutex = Lwt_mutex.create () in
+          let work, _ = Lwt.task () in
+          let holder = Lwt_mutex.with_lock mutex (fun () -> work) in
+          let waiter = Lwt_mutex.with_lock mutex (fun () -> Lwt.return_unit) in
+          let timeout, fire = Lwt.task () in
+          let jobs = Lwt.pick [timeout; Lwt.join (order holder waiter)] in
+          Lwt.wakeup fire ();
+          Lwt.state jobs = Lwt.Return ()
+          && Lwt.state (Lwt_mutex.lock mutex) = Lwt.Return ()
+        in
+        Lwt.return
+          (free_after_timeout (fun h w -> [h; w])
+          && free_after_timeout (fun h w -> [w; h]))) ]
