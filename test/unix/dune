@@ -31,7 +31,8 @@
    notification_fatal
    notification_exit
    signal_action_raises
-   signal_handler_id)))
+   signal_handler_id
+   exit_nested)))
 
 (executable
  (name dummy)
@@ -289,3 +290,11 @@
  (enabled_if
   (<> %{os_type} "Win32"))
  (libraries lwt.unix))
+
+; A program that stops inside nested callbacks still runs its exit hooks.
+
+(test
+ (name exit_nested)
+ (package lwt)
+ (modules exit_nested)
+ (libraries lwt.unix threads))

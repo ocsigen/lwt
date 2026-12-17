@@ -1342,7 +1342,11 @@ end = struct
   let abandon_wakeups () =
     let sched = self_sched () in
     if sched.current_callback_nesting_depth <> 0
-    then leave_resolution_loop sched Lwt_storage.empty
+    then begin
+      (* leave all the levels, not only the innermost one *)
+      sched.current_callback_nesting_depth <- 1;
+      leave_resolution_loop sched Lwt_storage.empty
+    end
 
   let run_callbacks_or_defer_them
         ?(allow_deferring = true)
