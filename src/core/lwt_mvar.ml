@@ -92,8 +92,7 @@ let rec next_writer mvar =
         mvar.mvar_contents <- Some v';
         Lwt.wakeup_later w ()
       end
-      else
-        next_writer mvar
+      else next_writer mvar
   | None -> mvar.mvar_contents <- None
 
 let take_available_unchecked mvar =
