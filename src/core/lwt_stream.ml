@@ -244,10 +244,6 @@ let notify_pusher info last =
   info.pushb_push_wakener <- wakener;
   Lwt.wakeup_later old_wakener ()
 
-(* Whether a push is blocked, waiting for a free place. A canceled push keeps
-   its element in [pushb_pending] until its handler runs, and a callback that
-   the same [Lwt.cancel] runs before that handler can read the stream. That
-   element must not enter the stream. *)
 let has_pending_push info =
   info.pushb_pending <> None && Lwt.is_sleeping info.pushb_push_waiter
 
