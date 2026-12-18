@@ -145,21 +145,6 @@ module Outputs = Weak.Make (struct
     let equal = ( == )
   end)
 
-(* A wrapper of either mode. Unboxed, so that the weak table below holds the
-   wrapper itself, not a box that would be collected at once. *)
-type hidden = Hidden : 'mode wrapper -> hidden [@@unboxed]
-
-module Hidden = Weak.Make (struct
-    type t = hidden
-
-    let hash _ = hash_channel ()
-
-    (* Physical equality of the channels, compared through a field whose type
-       does not depend on the mode. *)
-    let equal (Hidden a) (Hidden b) =
-      a.channel.abort_waiter == b.channel.abort_waiter
-  end)
-
 let position : type mode. mode channel -> int64 =
  fun wrapper ->
   let wrapper = resolve wrapper in
@@ -482,27 +467,6 @@ let flush_all () = flush_registry (Lwt_dls.get outputs)
 let () =
   (* Flush all output channels opened by the main domain on exit: *)
   if Lwt_dls.is_main_domain () then Lwt_main.at_exit flush_all
-
-let close_registry registry =
-  let channels = Hidden.fold (fun x l -> x :: l) registry [] in
-  Lwt_list.iter_p
-    (fun (Hidden wrapper) ->
-       Lwt.catch (fun () -> close_wrapper wrapper) (fun _ -> Lwt.return_unit))
-    channels
-
-(* Per domain, the channels registered by [close_on_finalise]. A spawned domain
-   closes them in its last exit hook. After that, their finalizers would run
-   on another domain, which cannot close them. The main domain leaves them to
-   the end of the process. *)
-let hidden : Hidden.t Lwt_dls.t =
-  Lwt_dls.new_key (fun () ->
-    let registry = Hidden.create 8 in
-    if not (Lwt_dls.is_main_domain ())
-    then
-      ignore
-        (Lwt_main.Exit_hooks.add_last (fun () -> close_registry registry)
-         : Lwt_main.Exit_hooks.hook);
-    registry)
 
 let no_seek _pos _cmd =
   Lwt.fail (Failure "Lwt_io.seek: seek not supported on this channel")
@@ -1789,6 +1753,40 @@ let establish_server_deprecated ?fd ?buffer_size ?backlog sockaddr f =
      This emulates an old, deprecated behavior. *)
   Lwt.ignore_result server_started;
   server
+
+(* The [hidden] wrapper must be unboxed for the weak table below. *)
+type hidden = Hidden : 'mode wrapper -> hidden [@@unboxed]
+
+module Hidden = Weak.Make (struct
+    type t = hidden
+
+    let hash _ = hash_channel ()
+
+    (* Physical equality via a field whose type does not depend on the mode. *)
+    let equal (Hidden a) (Hidden b) =
+      a.channel.abort_waiter == b.channel.abort_waiter
+  end)
+
+let close_registry registry =
+  let channels = Hidden.fold (fun x l -> x :: l) registry [] in
+  Lwt_list.iter_p
+    (fun (Hidden wrapper) ->
+       Lwt.catch (fun () -> close_wrapper wrapper) (fun _ -> Lwt.return_unit))
+    channels
+
+(* Per domain, the channels registered by [close_on_finalise]. A spawned domain
+   closes them in its last exit hook. After that, their finalizers would run
+   on another domain, which cannot close them. The main domain leaves them to
+   the end of the process. *)
+let hidden : Hidden.t Lwt_dls.t =
+  Lwt_dls.new_key (fun () ->
+    let registry = Hidden.create 8 in
+    if not (Lwt_dls.is_main_domain ())
+    then
+      ignore
+        (Lwt_main.Exit_hooks.add_last (fun () -> close_registry registry)
+         : Lwt_main.Exit_hooks.hook);
+    registry)
 
 (* The finalizer may run on another domain once the channel's domain has gone.
    Closing would raise there, and the exit hook of that domain already closed
