@@ -1768,11 +1768,16 @@ module Hidden = Weak.Make (struct
   end)
 
 let close_registry registry =
-  let channels = Hidden.fold (fun x l -> x :: l) registry [] in
-  Lwt_list.iter_p
-    (fun (Hidden wrapper) ->
-       Lwt.catch (fun () -> close_wrapper wrapper) (fun _ -> Lwt.return_unit))
-    channels
+  Lwt.join
+    (Hidden.fold
+       (fun (Hidden wrapper) ps ->
+          let p =
+            Lwt.catch
+              (fun () -> close_wrapper wrapper)
+              (fun _ -> Lwt.return_unit)
+          in
+          p :: ps)
+       registry [])
 
 (* Per domain, the channels registered by [close_on_finalise]. A spawned domain
    closes them in its last exit hook. After that, their finalizers would run
@@ -1802,7 +1807,9 @@ let ignore_close ch = if owned ch then ignore (close ch)
 let close_on_finalise ch =
   let wrapper = resolve ch in
   check_owner wrapper.channel.owner;
-  Gc.finalise ignore_close ch;
+  Gc.finalise (fun ch ->
+    if (resolve ch).channel.owner = Lwt_dls.self_token ()
+    then ignore (close ch));
   Hidden.add (Lwt_dls.get hidden) (Hidden wrapper)
 
 let make_stream f lazy_ic =
