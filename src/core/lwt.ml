@@ -626,12 +626,13 @@ end = struct
         p''
 
   (* [read_underlying_state p] returns the state of [p]'s underlying promise,
-     without shortening the chain of proxies and reading [p.state] only once at
-     each step. It is for functions that may read a promise of another domain,
-     such as [Lwt.state]: they must not write to [p], and must not re-read
-     [p.state] after checking that it is not a [Proxy] (another domain could
-     turn [p] into a [Proxy] in between, which would break the [underlying]
-     GADT invariant). *)
+     without shortening the chain of proxies.
+
+     It is called by functions that may read a promise of another domain
+     ([Lwt.state] and [Private.promise_owner_domain]). In order to work across
+     domains, it must not write to [p] (no proxy shortening), and it must read
+     the [state] field of each promise only once (another domain can change
+     that state into a [Proxy] at any time). *)
   let rec read_underlying_state : type u c.
     ('a, u, c) promise -> ('a, underlying, c) state
     =
@@ -1342,7 +1343,11 @@ end = struct
   let abandon_wakeups () =
     let sched = self_sched () in
     if sched.current_callback_nesting_depth <> 0
-    then leave_resolution_loop sched Lwt_storage.empty
+    then begin
+      (* leave all the levels, not only the innermost one *)
+      sched.current_callback_nesting_depth <- 1;
+      leave_resolution_loop sched Lwt_storage.empty
+    end
 
   let run_callbacks_or_defer_them
         ?(allow_deferring = true)
@@ -3179,4 +3184,15 @@ module Private = struct
   let[@inline] check_owner (owner : Lwt_dls.token) =
     if (owner :> int) <> (Lwt_dls.self_token () :> int)
     then raise Domain_crossing
+
+  (* [promise_owner_domain p] is the domain that owns [p], or [None] if [p] is
+     already resolved: a resolved promise has no owner. It is used by
+     {!Lwt_multicore.adopt} so that it can request the owner domain to attach a
+     callback. *)
+  let promise_owner_domain p =
+    let (Internal p) = to_internal_promise p in
+    match read_underlying_state p with
+    | Pending callbacks -> Some callbacks.owner.dom
+    | Fulfilled _ -> None
+    | Rejected _ -> None
 end

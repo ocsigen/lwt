@@ -131,3 +131,11 @@ module Exit_hooks : Hooks with type 'return_value kind = 'return_value Lwt.t
 val at_exit : (unit -> unit Lwt.t) -> unit
 (** [Lwt_main.at_exit hook] is the same as
     [ignore (Lwt_main.Exit_hooks.add_first hook)]. *)
+
+(**/**)
+
+val running_on_same_thread_as_loop : unit -> bool
+[@@alert trespassing "Internal to the Lwt packages, keep away."]
+
+val on_loop_start : (unit -> unit) -> unit
+[@@alert trespassing "Internal to the Lwt packages, keep away."]

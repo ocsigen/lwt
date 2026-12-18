@@ -7,6 +7,14 @@
   * Lwt_per_domain for top-level values with one instance per domain (such as
     a library's module-level mutex or pool)
 
+  * lwt_multicore: a new optional package (OCaml >= 5.2) to pass work and data
+    between Lwt loops on different domains. It provides Loop (spawn, post,
+    call), Ivar (a value several loops can wait for), adopt, Mutex,
+    Semaphore, Condition, Channel, Service and Workers. Every operation that
+    waits returns a local promise. Only data and functions go to another
+    domain, never a promise. The package is separate because it depends on
+    saturn.
+
 ====== Breaking changes ======
 
   * Lwt_unix.on_signal and Lwt_unix.on_signal_full: when a handler raises, the
@@ -69,6 +77,12 @@
   * Lwt_unix.on_signal_full: each handler of a signal gets its own id.
     Previously they all got the id of the first one, so a handler that
     disabled itself disabled the first one instead. (Vincent Balat)
+
+  * A program that had written to Lwt_io.stdout could hang at exit, when it
+    called exit in a nested callback or when an exception escaped from one.
+    The remaining exit hooks also run if a callback fails or calls exit
+    meanwhile.
+    (Vincent Balat, Jérôme Vouillon, #1163)
 
 ===== 6.1.3 =====
 
