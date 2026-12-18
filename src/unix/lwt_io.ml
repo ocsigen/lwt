@@ -103,11 +103,9 @@ and typ =
 
 [@@@ocaml.warning "+69"]
 
-(* [Per_domain] is for the standard channels, [zero] and [null], which stand
-   for one channel per domain. *)
 type 'mode channel =
-  | One of 'mode wrapper
-  | Per_domain of 'mode wrapper Lwt_dls.t
+  | One of 'mode wrapper (* for user-created channels *)
+  | Per_domain of 'mode wrapper Lwt_dls.t (* for [stdin], [stdout], [zero], and [null], which have domain-local buffers. *)
 
 type input_channel = input channel
 type output_channel = output channel
@@ -118,8 +116,6 @@ type direct_access =
   ; mutable da_max : int
   ; da_perform : unit -> int Lwt.t }
 
-(* The calling domain's wrapper. This is the only way to get a [wrapper] from a
-   [channel]. *)
 let[@inline] resolve = function One w -> w | Per_domain key -> Lwt_dls.get key
 let mode wrapper = (resolve wrapper).channel.mode
 

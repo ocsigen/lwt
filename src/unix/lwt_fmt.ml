@@ -9,16 +9,12 @@ module Lwt_dls = Lwt_dls
 
 [@@@alert "+trespassing"]
 
-(* A formatter queues what it prints, so it belongs to one domain, as the
-   channel it prints to does. *)
 type one = {commit : unit -> unit Lwt.t; fmt : Format.formatter}
 
-(* [Per_domain] is for [stdout] and [stderr], which stand for one formatter per
-   domain, like the channels they print to (see [Lwt_io.stdout]). *)
-type formatter = One of one | Per_domain of one Lwt_dls.t
+type formatter =
+  | One of one (* for user-made formatters: there's one copy of them *)
+  | Per_domain of one Lwt_dls.t (* for [stdout] and [stderr] which have domain-local buffers (see also [Lwt_io.stdout]). *)
 
-(* The calling domain's formatter. This is the only way to get a [one] from a
-   [formatter]. *)
 let[@inline] resolve = function One f -> f | Per_domain key -> Lwt_dls.get key
 let write_pending ppft = (resolve ppft).commit ()
 
@@ -39,9 +35,8 @@ let make_stream () =
   let out_string s i j = push @@ Some (String (s, i, j))
   and flush () = push @@ Some Flush in
   let fmt = Format.make_formatter out_string flush in
-  (* [Lwt_gc] runs the function on the domain that registered it. A plain
-     finalizer could run on another domain once this one has gone, and [push]
-     would raise there. *)
+  (* run the finaliser on the local domain (via [Lwt_gc] rather than [Gc]),
+     otherwise [push] raises. *)
   Lwt_gc.finalise (fun _ -> push None; Lwt.return_unit) fmt;
   let commit () = Lwt.return_unit in
   stream, make_formatter ~commit ~fmt ()

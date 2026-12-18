@@ -7,11 +7,14 @@
     thread to a value, without having to use [Lwt_unix.run] in the
     finalizer.
 
-    The function runs on the loop of the domain that registered it, at its
-    next iteration, since the finalizer's notification is delivered there. If
-    that domain has gone when the value is collected, the function does not
-    run: the notification names a channel that no longer exists, and is
-    dropped. *)
+    The registered function runs on the loop of the domain that called
+    [finalise]. Moreover, it is triggered on that domain via a
+    {!Lwt_unix.notification} which can include a small delay.
+
+    Note that the registered function returns [unit Lwt.t]. This implies the
+    registered function can only run if the Lwt loop is still running. If the
+    Lwt loop is not running when the registered function is invoked, it is
+    skipped instead. *)
 
 val finalise : ('a -> unit Lwt.t) -> 'a -> unit
 (** [finalise f x] ensures [f x] is evaluated after [x] has been
