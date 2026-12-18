@@ -105,7 +105,8 @@ and typ =
 
 type 'mode channel =
   | One of 'mode wrapper (* for user-created channels *)
-  | Per_domain of 'mode wrapper Lwt_dls.t (* for [stdin], [stdout], [zero], and [null], which have domain-local buffers. *)
+  | Per_domain of 'mode wrapper Lwt_dls.t
+(* for [stdin], [stdout], [zero], and [null], which have domain-local buffers. *)
 
 type input_channel = input channel
 type output_channel = output channel
@@ -1265,12 +1266,9 @@ let read_lines ic = Lwt_stream.from (fun _ -> read_line_opt ic)
 let write_lines oc lines =
   Lwt_stream.iter_s (fun line -> write_line oc line) lines
 
-(* Each domain gets its own channel, made by [make_one] on first use. Being in
-   that domain's table of outputs, the channel is flushed when the domain
-   exits. The main domain's channel is made now, as it was before channels
-   were per domain. *)
 let per_domain_channel make_one =
   let key = Lwt_dls.new_key (fun () -> resolve (make_one ())) in
+  (* Lwt_dls is per-domain lazy values, [ignore] forces the value on the main domain *)
   ignore (Lwt_dls.get key);
   Per_domain key
 
@@ -1286,14 +1284,13 @@ let null =
     make ~mode:output ~buffer:(Lwt_bytes.create min_buffer_size)
       (fun _str _ofs len -> Lwt.return len))
 
-(* The descriptors are shared by every domain (see [Lwt_unix.stdin]). On a
-   domain other than the main one, closing a standard channel leaves the
-   descriptor open. *)
 let standard ~mode fd =
   per_domain_channel (fun () ->
     if Lwt_dls.is_main_domain ()
     then of_fd ~mode fd
-    else of_fd ~close:(fun () -> Lwt.return_unit) ~mode fd)
+    else
+      (* the main domain is responsible for closing standard descriptors *)
+      of_fd ~close:(fun () -> Lwt.return_unit) ~mode fd)
 
 let stdin = standard ~mode:input Lwt_unix.stdin
 let stdout = standard ~mode:output Lwt_unix.stdout
@@ -1779,38 +1776,31 @@ let close_registry registry =
           p :: ps)
        registry [])
 
-(* Per domain, the channels registered by [close_on_finalise]. A spawned domain
-   closes them in its last exit hook. After that, their finalizers would run
-   on another domain, which cannot close them. The main domain leaves them to
-   the end of the process. *)
-let hidden : Hidden.t Lwt_dls.t =
+(* [close_on_finalise_registry] is a set of channels that need to be closed
+   when their domain's loop exits. *)
+let close_on_finalise_registry : Hidden.t Lwt_dls.t =
   Lwt_dls.new_key (fun () ->
     let registry = Hidden.create 8 in
     if not (Lwt_dls.is_main_domain ())
     then
+      (* The channel must be closed before the domain's loop is gone. Hence [Exit_hooks]. *)
       ignore
         (Lwt_main.Exit_hooks.add_last (fun () -> close_registry registry)
          : Lwt_main.Exit_hooks.hook);
     registry)
 
-(* The finalizer may run on another domain once the channel's domain has gone.
-   Closing would raise there, and the exit hook of that domain already closed
-   the channel (see [hidden]). *)
-let owned ch = (resolve ch).channel.owner = Lwt_dls.self_token ()
-let ignore_close ch = if owned ch then ignore (close ch)
-
-(* Closes the channel when it is collected, if its finalizer runs on the
-   channel's own domain. On a domain other than the main one, the channel is
-   also closed when that domain exits. Meant for the channels of a stream or a
-   process, which the user never closes. Must be called on the channel's own
-   domain, since it registers the channel with the calling domain. *)
+(* The channel is closed when it's garbage collected or when the domain's loop
+   exits. *)
 let close_on_finalise ch =
   let wrapper = resolve ch in
   check_owner wrapper.channel.owner;
   Gc.finalise (fun ch ->
     if (resolve ch).channel.owner = Lwt_dls.self_token ()
-    then ignore (close ch));
-  Hidden.add (Lwt_dls.get hidden) (Hidden wrapper)
+    then
+      (* if finaliser runs on another domain, then the channel will have already
+       be closed by the [close_on_finalise_registry] mechanism *)
+      ignore (close ch));
+  Hidden.add (Lwt_dls.get close_on_finalise_registry) (Hidden wrapper)
 
 let make_stream f lazy_ic =
   let lazy_ic =

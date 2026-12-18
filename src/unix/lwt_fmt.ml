@@ -13,7 +13,8 @@ type one = {commit : unit -> unit Lwt.t; fmt : Format.formatter}
 
 type formatter =
   | One of one (* for user-made formatters: there's one copy of them *)
-  | Per_domain of one Lwt_dls.t (* for [stdout] and [stderr] which have domain-local buffers (see also [Lwt_io.stdout]). *)
+  | Per_domain of one Lwt_dls.t
+(* for [stdout] and [stderr] which have domain-local buffers (see also [Lwt_io.stdout]). *)
 
 let[@inline] resolve = function One f -> f | Per_domain key -> Lwt_dls.get key
 let write_pending ppft = (resolve ppft).commit ()

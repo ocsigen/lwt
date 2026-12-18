@@ -41,12 +41,8 @@ type 'mode channel
     A channel belongs to the domain that created it. Using it from another
     domain raises {!Lwt.Domain_crossing}.
 
-    A channel is a mutable buffer with a lock made of Lwt promises. The check
-    keeps another domain from corrupting the buffer.
-
-    {!stdin}, {!stdout}, {!stderr}, {!zero} and {!null} can be used from any
-    domain. Each of them stands for one channel per domain, made on first use
-    on that domain. *)
+    The standard, pre-allocated channels {!stdin}, {!stdout}, {!stderr},
+    {!zero} and {!null} can be used from any domain. *)
 
 type input
 (** Input mode *)
@@ -83,13 +79,17 @@ val stdout : output_channel
 
     Lwt maintains one [stdout] channel for each domain, each with its own
     buffer and state over the same descriptor. A buffer is flushed onto
-    {!Lwt_unix.stdout} by {!flush}, when it is full, and otherwise soon after a
-    write, once the loop of its domain runs again. Output from several domains
-    therefore interleaves at flushes, not byte by byte.
+    {!Lwt_unix.stdout}
+    when it is requested by a call to [flush],
+    when the buffer is full,
+    when the scheduler takes the opportunity to flush (a little bit after a write),
+    or when the domain exits.
 
-    Closing it from a domain other than the main one flushes the buffer and
-    closes the channel of that domain. The descriptor stays open for the other
-    domains.
+    Output from several domains interleaves at flushes, not byte by byte.
+
+    Closing the local domain's [stdout] channel flushes it and prevents further
+    writes for the domain only. The other domains' [stdout] channels remain
+    available.
 
     The buffer of a domain is also flushed when that domain exits. For the main
     domain, that is when the process exits.
