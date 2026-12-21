@@ -98,16 +98,15 @@ type thread =
        Atomic because the worker writes it and its loop reads it. *)
   }
 
-(* Only used by the domain that owns it, so it needs no lock. *)
+(* [pool]s are used within an [Lwt_dls] (see below) so we don't need locks. *)
 type pool =
-  { free : thread Queue.t (* Free workers. *)
-  ; waiters : thread Lwt.u Lwt_sequence.t
-    (* Callers waiting for a free worker. *)
-  ; mutable count : int (* How many workers this loop has created. *)
-  ; mutable all : thread list
-    (* Every worker, to join them when the domain exits. *)
+  { free : thread Queue.t
+  ; waiters :
+      thread Lwt.u Lwt_sequence.t (* Callers waiting for a free worker. *)
+  ; mutable count : int (* Number of workers currently running *)
+  ; mutable all :
+      thread list (* All workers, for synchronisation when domain exits *)
   ; stopping : bool Atomic.t
-    (* Set when the domain exits. Atomic, since the workers read it. *)
   ; pending : (unit -> bool) Lwt_sequence.t
     (* The detached calls whose notification has not been handled yet. Each
        function resolves the promise if the task has run, and returns whether
@@ -143,19 +142,17 @@ let[@inline] self_pool () = Lwt_dls.get domain_pool
 let rec worker_loop pool worker =
   match CELL.get worker.task_cell with
   | None ->
-      (* Closed by [shutdown]. *)
+      (* None only if there are no pending jobs and the CELL is closed (by shutdown) *)
       ()
-  | Some (id, task) -> worker_task pool worker id task
-
-and worker_task pool worker id task =
-  task ();
-  (* If there is too much threads, exit. This can happen if the user
-     decreased the maximum: *)
-  if pool.count > max_threads () then Atomic.set worker.reuse false;
-  (* Wake the loop that submitted the task. *)
-  Lwt_unix.send_notification id;
-  if Atomic.get worker.reuse && not (Atomic.get pool.stopping)
-  then worker_loop pool worker
+  | Some (id, task) ->
+      task ();
+      (* If there is too much threads, exit. This can happen if the user
+         decreased the maximum: *)
+      if pool.count > max_threads () then Atomic.set worker.reuse false;
+      (* Wake the loop that submitted the task. *)
+      Lwt_unix.send_notification id;
+      if Atomic.get worker.reuse && not (Atomic.get pool.stopping)
+      then worker_loop pool worker
 
 (* create a new worker: *)
 let make_worker pool =
@@ -181,14 +178,10 @@ let get_worker pool =
   then Lwt.return (make_worker pool)
   else (Lwt.add_task_r [@ocaml.warning "-3"]) pool.waiters
 
-(* Stops this loop's workers and waits for them, so that the domain can
-   terminate.
+(* Stops this loop's workers.
 
-   The cells of all workers are closed, not only those of the free ones. A
-   worker that finished its task after the loop stopped waits on its cell
-   without being in [free], since only the loop puts workers back there. A
-   waiting worker leaves once its cell is closed, after running a task already
-   in it. A busy worker leaves after its task, when it sees [stopping].
+   All cells are closed. Free workers receive [None] and stop. Busy workers
+   check [stopping] when they finish their current task and stop.
 
    This may run before or after the exit hooks of [Lwt_main]. A worker that an
    exit hook creates after [shutdown] leaves after its one task, and
@@ -232,7 +225,6 @@ let set_bounds (min, max) =
   Atomic.set bounds (min, max);
   launch_workers min
 
-(* Per loop, so that each loop launches its own minimum of workers. *)
 let initialized : bool ref Lwt_dls.t = Lwt_dls.new_key (fun () -> ref false)
 
 let init min max _errlog =
@@ -251,7 +243,6 @@ let simple_init () =
     launch_workers (fst (Atomic.get bounds))
   end
 
-(* All three report on the calling loop's pool. *)
 let nbthreads () = (self_pool ()).count
 
 let nbthreadsqueued () =
