@@ -1799,7 +1799,7 @@ let close_on_finalise ch =
     then
       (* if finaliser runs on another domain, then the channel will have already
        be closed by the [close_on_finalise_registry] mechanism *)
-      ignore (close ch));
+      ignore (close ch)) ch;
   Hidden.add (Lwt_dls.get close_on_finalise_registry) (Hidden wrapper)
 
 let make_stream f lazy_ic =
