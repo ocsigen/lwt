@@ -13,6 +13,10 @@
    ocaml_runtime_exc_5
    ocaml_runtime_exc_6
    set_engine
+   loop_start_hook
+   loop_thread
+   fork_child_hook
+   loop_exit_raise
    domain_shared_lazies
    domain_exit_hooks
    domain_engines
@@ -39,7 +43,8 @@
    domain_gc
    domain_soak
    domain_exit_main
-   domain_emfile)))
+   domain_emfile
+   exit_nested)))
 
 ; The main domain's exit hooks can still run jobs. The test passes if the
 ; program exits. Builds everywhere, since it needs no second domain.
@@ -397,6 +402,53 @@
  (name signal_handler_id)
  (package lwt)
  (modules signal_handler_id)
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix))
+
+; A program that stops inside nested callbacks still runs its exit hooks.
+
+(test
+ (name exit_nested)
+ (package lwt)
+ (modules exit_nested)
+ (libraries lwt.unix threads))
+
+; Lwt_main.on_loop_start, an internal hook.
+
+(test
+ (name loop_start_hook)
+ (package lwt)
+ (modules loop_start_hook)
+ (libraries lwt.unix))
+
+; Lwt_main.running_on_same_thread_as_loop, an internal function.
+
+(test
+ (name loop_thread)
+ (package lwt)
+ (modules loop_thread)
+ (libraries lwt.unix threads.posix))
+
+; Lwt_unix.on_fork_child, an internal hook. Uses fork, hence not on Windows.
+
+(test
+ (name fork_child_hook)
+ (package lwt)
+ (modules fork_child_hook)
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix))
+
+; A callback of Lwt_unix.at_loop_exit that raises does not skip the others.
+; Needs a second domain, hence OCaml 5. Uses Unix.alarm, hence not on Windows.
+
+(test
+ (name loop_exit_raise)
+ (package lwt)
+ (modules loop_exit_raise)
+ (build_if
+  (>= %{ocaml_version} "5.0"))
  (enabled_if
   (<> %{os_type} "Win32"))
  (libraries lwt.unix))

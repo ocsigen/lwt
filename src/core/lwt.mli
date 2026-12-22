@@ -2115,5 +2115,6 @@ module Private : sig
   [@@@alert "-trespassing"]
 
   val check_owner : Lwt_dls.token -> unit
+  val promise_owner_domain : 'a t -> Lwt_dls.token option
 end
 [@@alert trespassing "for internal use only, keep away"]

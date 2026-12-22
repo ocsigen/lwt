@@ -1,0 +1,498 @@
+; Two loops on two domains exchanging work through Lwt_multicore. OCaml >= 5.2,
+; like the library itself.
+
+(test
+ (name loop_post)
+ (package lwt_multicore)
+ (modules loop_post)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (libraries lwt.unix lwt_multicore))
+
+; An ivar: each loop that waits gets its own local promise.
+
+(test
+ (name ivar)
+ (package lwt_multicore)
+ (modules ivar)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (libraries lwt.unix lwt_multicore))
+
+(test
+ (name adopt)
+ (package lwt_multicore)
+ (modules adopt)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (libraries lwt.unix lwt_multicore))
+
+; adopt needs no setup: registration when a loop starts, work waiting for a
+; loop that has not started, an owner that leaves after attaching, an owner
+; without a loop, two runs, and cancellation.
+
+(test
+ (name adopt_setup)
+ (package lwt_multicore)
+ (modules adopt_setup)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; call runs a function on another loop: value, exception, rejection, a target
+; that leaves before or after f runs, a runtime exception, cancellation before
+; and after f runs, our own loop.
+
+(test
+ (name call)
+ (package lwt_multicore)
+ (modules call)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+(test
+ (name sync)
+ (package lwt_multicore)
+ (modules sync)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (libraries lwt.unix lwt_multicore))
+
+(test
+ (name channel)
+ (package lwt_multicore)
+ (modules channel)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (libraries lwt.unix lwt_multicore))
+
+(test
+ (name service)
+ (package lwt_multicore)
+ (modules service)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (libraries lwt.unix lwt_multicore))
+
+; A program in the style of the examples of the documentation.
+
+(test
+ (name example)
+ (package lwt_multicore)
+ (modules example)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (libraries lwt.unix lwt_multicore))
+
+; An exit hook that stops a service: the process must exit.
+
+(test
+ (name exit_hooks)
+ (package lwt_multicore)
+ (modules exit_hooks)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; An exit hook of a spawned domain that waits for another domain.
+
+(test
+ (name exit_hook_wait)
+ (package lwt_multicore)
+ (modules exit_hook_wait)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; A lock handed to a loop that leaves before running it comes back.
+
+(test
+ (name departed_loop)
+ (package lwt_multicore)
+ (modules departed_loop)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; A resource handed to a waiter of a loop that is not running waits for that
+; loop: it moves on when the loop runs again, or when the wait is canceled.
+
+(test
+ (name idle_loop)
+ (package lwt_multicore)
+ (modules idle_loop)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; An adoption whose owner leaves before attaching the callback is rejected.
+
+(test
+ (name departed_owner)
+ (package lwt_multicore)
+ (modules departed_owner)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; A service killed by a runtime exception.
+
+(test
+ (name service_fatal)
+ (package lwt_multicore)
+ (modules service_fatal)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; A service with several requests in flight that dies: each one gets the
+; exception, the later calls get Stopped.
+
+(test
+ (name service_concurrent_death)
+ (package lwt_multicore)
+ (modules service_concurrent_death)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; Many waiters canceled in a row: must be linear, and leave nothing behind.
+
+(test
+ (name cancel_storm)
+ (package lwt_multicore)
+ (modules cancel_storm)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; A holder and a waiter canceled together: what the waiter was served goes
+; back.
+
+(test
+ (name cancel_together)
+ (package lwt_multicore)
+ (modules cancel_together)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; A waiter served by another domain and canceled by its own before its loop
+; runs: what it was given comes back at once, and only once.
+
+(test
+ (name handover)
+ (package lwt_multicore)
+ (modules handover)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; Lwt.pick over waits served by another domain while the loop is busy: the
+; losers are canceled first, and no item or mutex is lost. Served by their own
+; loop in one callback, a loser keeps what it got, and its state shows it.
+
+(test
+ (name pick)
+ (package lwt_multicore)
+ (modules pick)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; Producers and consumers on several domains, canceling at random, on a
+; rendezvous channel and small bounded ones: no item lost or duplicated.
+
+(test
+ (name channel_stress)
+ (package lwt_multicore)
+ (modules channel_stress)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; A producer waiting for room keeps its turn: the room freed for it is reserved
+; until it retries, and a later producer waits behind it.
+
+(test
+ (name channel_order)
+ (package lwt_multicore)
+ (modules channel_order)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; Resolving from a system thread of the waiter's own domain wakes its loop.
+
+(test
+ (name systhread)
+ (package lwt_multicore)
+ (modules systhread)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore threads.posix))
+
+; Work that reposts itself to its own loop does not keep the loop to itself.
+
+(test
+ (name drain_bound)
+ (package lwt_multicore)
+ (modules drain_bound)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; A domain that never runs Lwt can resolve, unlock, release and push without
+; building a loop.
+
+(test
+ (name loopless)
+ (package lwt_multicore)
+ (modules loopless)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; A lock given back at retirement skips the other waiters of that loop.
+
+(test
+ (name retired_handover)
+ (package lwt_multicore)
+ (modules retired_handover)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; Waiting in a loop run after the retirement fails.
+
+(test
+ (name late_loop)
+ (package lwt_multicore)
+ (modules late_loop)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; A first loop run after the retirement runs.
+
+(test
+ (name late_first_loop)
+ (package lwt_multicore)
+ (modules late_first_loop)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; Canceling Service.stop does not block the calling loop.
+
+(test
+ (name shutdown_cancel)
+ (package lwt_multicore)
+ (modules shutdown_cancel)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; Work posted after work that ends the loop runs at the next run.
+
+(test
+ (name drain_exception)
+ (package lwt_multicore)
+ (modules drain_exception)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; A service whose loop cannot start: calls and shutdown are rejected.
+
+(test
+ (name service_no_loop)
+ (package lwt_multicore)
+ (modules service_no_loop)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; A service that dies while idle, with a request handed to its loop: the call
+; is rejected.
+
+(test
+ (name service_idle_death)
+ (package lwt_multicore)
+ (modules service_idle_death)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; Loop.spawn and Loop.stop.
+
+(test
+ (name loop_spawn)
+ (package lwt_multicore)
+ (modules loop_spawn)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; A loop or a service that stops itself, from its own loop: its loop ends, and
+; a later stop from another domain joins its domain.
+
+(test
+ (name self_stop)
+ (package lwt_multicore)
+ (modules self_stop)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; Ivar.try_resolve, try_reject, of_value and peek.
+
+(test
+ (name ivar_try)
+ (package lwt_multicore)
+ (modules ivar_try)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; The functions that do not wait.
+
+(test
+ (name nonblocking)
+ (package lwt_multicore)
+ (modules nonblocking)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; Condition.wait with its mutex, and Semaphore.with_acquire.
+
+(test
+ (name condition_mutex)
+ (package lwt_multicore)
+ (modules condition_mutex)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; The setup function of a service runs on its domain.
+
+(test
+ (name service_init)
+ (package lwt_multicore)
+ (modules service_init)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; Workers share one queue.
+
+(test
+ (name workers_sharing)
+ (package lwt_multicore)
+ (modules workers_sharing)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; Workers given a runner: inline, a thread per task, a pool of domains, a
+; manual one, and one that refuses tasks.
+
+(test
+ (name workers_runner)
+ (package lwt_multicore)
+ (modules workers_runner)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries threads.posix lwt.unix lwt_multicore))
+
+; A batch of notifications cut short by an exception.
+
+(test
+ (name inbox_fatal_batch)
+ (package lwt_multicore)
+ (modules inbox_fatal_batch)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))
+
+; The inbox after Lwt_unix.fork.
+
+(test
+ (name fork_inbox)
+ (package lwt_multicore)
+ (modules fork_inbox)
+ (build_if
+  (>= %{ocaml_version} "5.2"))
+ (enabled_if
+  (<> %{os_type} "Win32"))
+ (libraries lwt.unix lwt_multicore))

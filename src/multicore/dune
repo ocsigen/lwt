@@ -1,0 +1,11 @@
+; Communication between Lwt loops running on different domains. A separate opam
+; package, so that `lwt` does not depend on Saturn, and still supports OCaml
+; 4.14 and js_of_ocaml.
+
+(library
+ (name lwt_multicore)
+ (public_name lwt_multicore)
+ (synopsis "Communication primitives between Lwt loops on several domains")
+ (enabled_if
+  (>= %{ocaml_version} "5.2"))
+ (libraries lwt.unix saturn threads))
