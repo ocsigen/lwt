@@ -68,9 +68,43 @@ external encode_notification :
 (* Forward references; set once below. *)
 let drain_notifications : (int -> unit) ref = ref (fun _ -> ())
 let drop_signal_subscriptions : (unit -> unit) ref = ref (fun () -> ())
-let purge_notifiers : (int -> unit) ref = ref (fun _ -> ())
 
-type notification = int (* a simple id, carrying its channel's index *)
+(* a not-so-simple id, see [lwt_unix_stubs.c] documentation *)
+type notification = int
+
+type notifier =
+  { notify_handler : unit -> unit
+  ; notify_once : bool
+    (* Whether to remove the notifier after the reception of the first
+       notification *)
+  }
+
+module Notifiers = Map.Make (Int)
+
+(* [last] is the last id handed out. See
+   https://github.com/ocsigen/lwt/issues/277 and
+   https://github.com/ocsigen/lwt/pull/278 for its initial value. *)
+type notifiers = {map : notifier Notifiers.t; last : notification}
+
+(* The notification table is process-wide so that separate domains can send
+   each other notifications.
+   Atomic is necessary here, a mutex wouldn't do because signal handlers also
+   use notifications and can occur during an update. *)
+let notifiers = Atomic.make {map = Notifiers.empty; last = 0x7FFFFFFF - 1000}
+
+(* A channel's ids form one range of keys, so the purge splits it out of the
+   map rather than going through the whole table. *)
+let rec purge_notifiers notification_channel =
+  let first, last = notification_channel_ids notification_channel in
+  let t = Atomic.get notifiers in
+  match Notifiers.find_first_opt (fun id -> id >= first) t.map with
+  | Some (id, _) when id <= last ->
+      let below, _, rest = Notifiers.split first t.map in
+      let _, _, above = Notifiers.split last rest in
+      (* [below] and [above] have no key in common. *)
+      let map = Notifiers.union (fun _ _ _ -> assert false) below above in
+      if not (Atomic.compare_and_set notifiers t {t with map}) then purge_notifiers notification_channel
+  | _ -> ()
 
 module Signal_map = Map.Make (struct
     type t = int
@@ -87,10 +121,9 @@ and signal_handler_id = signal_handler option ref
 
 type resource_usage = {ru_utime : float; ru_stime : float}
 
-(* Per-domain state, created on first use. *)
 type domain_state =
-  { chan : int (* The notification channel that wakes up this loop. *)
-  ; event : Lwt_engine.event (* Watches the channel. *)
+  { notification_channel : int (* The notification channel that wakes up this loop. *)
+  ; notification_event : Lwt_engine.event (* Watches the channel. *)
   ; jobs : (unit Lwt.t * (exn -> unit)) Lwt_sequence.t
     (* The jobs in flight, with the function that aborts each. *)
   ; mutable job_count : int
@@ -112,16 +145,16 @@ let rec abort_jobs_aux jobs exn =
 
 let domain_state : domain_state Lwt_dls.t =
   Lwt_dls.new_key (fun () ->
-    let fd, chan = new_notification_channel () in
-    let event =
-      try Lwt_engine.on_readable fd (fun _ -> !drain_notifications chan)
+    let fd, notification_channel = new_notification_channel () in
+    let notification_event =
+      try Lwt_engine.on_readable fd (fun _ -> !drain_notifications notification_channel)
       with exn ->
-        free_notification_channel chan;
+        free_notification_channel notification_channel;
         Lwt.reraise exn
     in
     let state =
-      { chan
-      ; event
+      { notification_channel
+      ; notification_event
       ; jobs = Lwt_sequence.create ()
       ; job_count = 0
       ; signals = Signal_map.empty
@@ -129,40 +162,22 @@ let domain_state : domain_state Lwt_dls.t =
       ; sigchld_installed = false
       ; retired = false }
     in
-    (* Retire the channel when the domain exits. Exit hooks may run jobs
-       ([Lwt_io.flush_all] does), so they must run first. This holds since
-       [Lwt_main] calls {!ensure_channel} before registering the callback that
-       runs them, and [Domain.at_exit] callbacks run in reverse order of
-       registration.
-
-       The main domain never retires its channel: its exit hooks are a
-       [Stdlib.at_exit], which runs after every [Domain.at_exit].
-
-       Callbacks that run after this one cannot create notifications. We do not
-       give the loop a new channel then, as it could never be freed: OCaml
-       ignores a [Domain.at_exit] registered during the exit. *)
     if not (Lwt_dls.is_main_domain ())
     then
+      (* Not for the main domain because it runs its exit hooks at [Stdlib.at_exit]. *)
       Lwt_dls.at_domain_exit (fun () ->
-        (* Set first, so that a finalizer that runs during the purge cannot add
-           a notification after it. *)
+        (* Set retired first so that finalisers can't add notifications anymore *)
         state.retired <- true;
-        (* Fail the jobs in flight, since their completions would arrive on
-           this channel, which nobody will read any more. *)
         abort_jobs_aux state.jobs
           (Failure "Lwt_unix: the domain exited while the job ran");
         state.job_count <- 0;
-        (* Unsubscribe from signals, or the process-wide handler would stay
-           installed with no loop to deliver to. *)
         !drop_signal_subscriptions ();
-        Lwt_engine.stop_event event;
-        (* Purge before freeing the channel. Once it is freed, another domain
-           may reuse its index, and the purge would remove its notifications
-           too. *)
-        !purge_notifiers chan;
+        Lwt_engine.stop_event notification_event;
+        (* Purge before freeing to allow reuse. *)
+        purge_notifiers notification_channel;
         (* A notification sent between the purge and the free lands in a buffer
            that is ignored, so the two need not be atomic. *)
-        free_notification_channel chan);
+        free_notification_channel notification_channel);
     state)
 
 let retired () =
@@ -175,7 +190,7 @@ let[@inline] live_state () =
   let state = Lwt_dls.get domain_state in
   if state.retired then retired () else state
 
-let[@inline] self_channel () = (live_state ()).chan
+let[@inline] self_channel () = (live_state ()).notification_channel
 
 (* For [Lwt_main]; see [domain_state]. *)
 let ensure_channel () = ignore (Lwt_dls.get domain_state)
@@ -253,25 +268,24 @@ let notifiers = Atomic.make {map = Notifiers.empty; last = 0x7FFFFFFF - 1000}
    only 32768 where they have 31. *)
 let local_count = notification_local_count ()
 
-let rec find_free_local map chan local tries =
+let rec find_free_local map notification_channel local tries =
   if tries = 0
   then
     failwith "Lwt_unix.make_notification: too many notifications on this loop";
-  let id = encode_notification chan local in
-  (* 0 is never handed out: in the C table of signal subscriptions it means
-     nobody. *)
+  let id = encode_notification notification_channel local in
+  (* 0 is never handed out fomr C *)
   if id = 0 || Notifiers.mem id map
-  then find_free_local map chan (local + 1) (tries - 1)
+  then find_free_local map notification_channel (local + 1) (tries - 1)
   else local
 
 let make_notification ?(once = false) f =
-  let chan = self_channel () in
+  let notification_channel = self_channel () in
   let notifier = {notify_once = once; notify_handler = f} in
   let rec add () =
     let t = Atomic.get notifiers in
     (* Searches [t] for a free id; [add] starts again if [t] is stale. *)
-    let local = find_free_local t.map chan (t.last + 1) local_count in
-    let id = encode_notification chan local in
+    let local = find_free_local t.map notification_channel (t.last + 1) local_count in
+    let id = encode_notification notification_channel local in
     let t' = {map = Notifiers.add id notifier t.map; last = local} in
     if Atomic.compare_and_set notifiers t t' then id else add ()
   in
@@ -2505,7 +2519,7 @@ let rec drain_pending_batches batches =
 
 let () =
   drain_notifications :=
-    fun chan ->
+    fun notification_channel ->
       (* [recv_notifications] empties the buffer, so the batch is queued before
          handlers run. If a handler raises, the channel is woken up so the
          remaining notifications run the next time the loop runs. This holds
@@ -2516,7 +2530,7 @@ let () =
          loop. *)
       let batches = Lwt_dls.get pending_batches in
       let wakeup = Lwt_dls.get wakeup_notification in
-      let ids = recv_notifications chan in
+      let ids = recv_notifications notification_channel in
       if Array.exists (fun id -> id <> wakeup) ids
       then Queue.add {ids; next = 0} batches;
       try drain_pending_batches batches
@@ -2631,14 +2645,14 @@ let fork () =
       (* New descriptors for the channel, which keeps its index and generation,
          so that the ids made before the fork remain valid. *)
       let old = Lwt_dls.get domain_state in
-      Lwt_engine.stop_event old.event;
-      let fd = reset_notification_channel old.chan in
-      let event =
-        Lwt_engine.on_readable fd (fun _ -> !drain_notifications old.chan)
+      Lwt_engine.stop_event old.notification_event;
+      let fd = reset_notification_channel old.notification_channel in
+      let notification_event =
+        Lwt_engine.on_readable fd (fun _ -> !drain_notifications old.notification_channel)
       in
       (* A new record, so that the closures of the jobs cancelled below do not
          update the new count. *)
-      Lwt_dls.set domain_state {old with event; job_count = 0};
+      Lwt_dls.set domain_state {old with notification_event; job_count = 0};
       (* Collect all pending jobs. *)
       let jobs = (self_state ()).jobs in
       let l = Lwt_sequence.fold_l (fun (_, f) l -> f :: l) jobs [] in
