@@ -1449,8 +1449,8 @@ val make_notification : ?once:bool -> (unit -> unit) -> notification
     if [once] is specified, then the notification is stopped after
     the first time it is received. It defaults to [false].
 
-    [f] runs on the domain that created the notification, whichever domain
-    sends it.
+    [f] runs on the domain that created the notification, even if
+    a different domain calls {!send_notification}.
 
     When a spawned domain exits, Lwt closes its notification channel. A
     [Domain.at_exit] callback that runs after that can no longer create a

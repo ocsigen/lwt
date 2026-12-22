@@ -729,8 +729,6 @@ let rec wrap_syscall event ch action =
   check_descriptor ch;
   Lazy.force ch.blocking >>= fun blocking ->
   try
-    (* On another domain, a shared descriptor is not waited for (see
-       [register_action]). *)
     if
       (not blocking)
       || (event = Read && unix_readable ch.fd)
@@ -1482,8 +1480,6 @@ let dup ?cloexec ch =
 
 let dup2 ?cloexec ch1 ch2 =
   check_descriptor ch1;
-  (* Only the owner, even for a shared descriptor, since redirecting it affects
-     every domain. *)
   check_owner ch2.owner;
   Unix.dup2 ?cloexec ch1.fd ch2.fd;
   ch2.set_flags <- ch1.set_flags;
@@ -2451,19 +2447,19 @@ let tcflow ch act =
 
 type pending_batch = {ids : int array; mutable next : int}
 
-(* Per domain: the notifications already drained from this loop's channel by
-   [recv_notifications] that have not been handled yet. Kept in FIFO order so
-   that if a handler raises (including a runtime exception) or calls [exit]
-   (which runs [Lwt_main] exit hooks in the loop), the notifications behind it
-   are not lost and stay ahead of notifications sent afterwards. Every batch in
-   the queue has [next < Array.length ids]. Reading the queue does not create
-   the channel. *)
+(* [pending_batches] contains the notifications which have already drained from
+   this loop's channel (see by [recv_notifications]) but which have
+   not yet been handled.
+   The notifications are processed in FIFO order so that if a handler raises
+   (including a runtime exception) or calls [exit] (which runs [Lwt_main] exit
+   hooks in the loop), the rest of the notifications are not lost. Every batch in
+   the queue has [next < Array.length ids]. *)
 let pending_batches : pending_batch Queue.t Lwt_dls.t =
   Lwt_dls.new_key Queue.create
 
-(* Per domain: a sentinel notification used only to make this loop's channel
-   readable again when its queue still has unhandled notifications. The first
-   drain creates it, so it exists before anything is queued. *)
+(* [wakeup_notification] is a sentinel notification. It makes the loop's
+   notification_channel readable when the unhandled notification queue is not
+   empty. *)
 let wakeup_notification : notification Lwt_dls.t =
   Lwt_dls.new_key (fun () -> make_notification ignore)
 
@@ -2497,13 +2493,14 @@ let () =
          allocation failure on [Out_of_memory] cannot prevent waking the
          loop. *)
       let batches = Lwt_dls.get pending_batches in
-      let wakeup = Lwt_dls.get wakeup_notification in
+      let wakeup_notification = Lwt_dls.get wakeup_notification in
       let ids = recv_notifications notification_channel in
-      if Array.exists (fun id -> id <> wakeup) ids
+      if Array.exists (fun id -> id <> wakeup_notification) ids
       then Queue.add {ids; next = 0} batches;
       try drain_pending_batches batches
       with exn ->
-        if not (Queue.is_empty batches) then send_notification wakeup;
+        if not (Queue.is_empty batches)
+        then send_notification wakeup_notification;
         let bt = Printexc.get_raw_backtrace () in
         Printexc.raise_with_backtrace exn bt
 
@@ -2598,7 +2595,7 @@ let reinstall_signal_handler signum =
 
 external reset_after_fork : unit -> unit = "lwt_unix_reset_after_fork"
 
-(* TODO: replace fork with something thread+domain safe *)
+(* TODO: deprecate fork in the interface, offer a wrapper around spawn *)
 let fork () =
   (* No domain check is needed, since the runtime refuses [Unix.fork] once any
      domain has been spawned. *)
