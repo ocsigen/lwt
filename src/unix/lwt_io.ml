@@ -1794,12 +1794,14 @@ let close_on_finalise_registry : Hidden.t Lwt_dls.t =
 let close_on_finalise ch =
   let wrapper = resolve ch in
   check_owner wrapper.channel.owner;
-  Gc.finalise (fun ch ->
-    if (resolve ch).channel.owner = Lwt_dls.self_token ()
-    then
-      (* if finaliser runs on another domain, then the channel will have already
-       be closed by the [close_on_finalise_registry] mechanism *)
-      ignore (close ch)) ch;
+  Gc.finalise
+    (fun ch ->
+       if (resolve ch).channel.owner = Lwt_dls.self_token ()
+       then
+         (* if finaliser runs on another domain, then the channel will have already
+            be closed by the [close_on_finalise_registry] mechanism *)
+         ignore (close ch))
+    ch;
   Hidden.add (Lwt_dls.get close_on_finalise_registry) (Hidden wrapper)
 
 let make_stream f lazy_ic =

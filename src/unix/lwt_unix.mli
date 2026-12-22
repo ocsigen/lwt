@@ -1604,19 +1604,9 @@ val install_sigchld_handler : unit -> unit
 
 val ensure_channel : unit -> unit
 [@@alert trespassing "Internal to the Lwt packages, keep away."]
-(** Creates this domain's notification channel if it does not exist yet.
-    [Lwt_main] calls it before it registers the drain of exit hooks, so that
-    the drain runs while the channel still exists. *)
 
 val notification_channel_closed : unit -> bool
 [@@alert trespassing "Internal to the Lwt packages, keep away."]
-(** Whether this domain's notification channel has been closed, at the exit of
-    the domain. {!Lwt_preemptive.detach} then runs its function directly. *)
 
 val wake_pending_notifications : unit -> unit
 [@@alert trespassing "Internal to the Lwt packages, keep away."]
-(** [wake_pending_notifications ()] wakes the calling domain's notification
-    channel if notifications drained from it have not all been handled yet.
-
-    For internal use: {!Lwt_main} calls it before running exit hooks, in case
-    [Stdlib.exit] was called from a notification handler. *)

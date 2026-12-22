@@ -103,7 +103,8 @@ let rec purge_notifiers notification_channel =
       let _, _, above = Notifiers.split last rest in
       (* [below] and [above] have no key in common. *)
       let map = Notifiers.union (fun _ _ _ -> assert false) below above in
-      if not (Atomic.compare_and_set notifiers t {t with map}) then purge_notifiers notification_channel
+      if not (Atomic.compare_and_set notifiers t {t with map})
+      then purge_notifiers notification_channel
   | _ -> ()
 
 module Signal_map = Map.Make (struct
@@ -122,7 +123,8 @@ and signal_handler_id = signal_handler option ref
 type resource_usage = {ru_utime : float; ru_stime : float}
 
 type domain_state =
-  { notification_channel : int (* The notification channel that wakes up this loop. *)
+  { notification_channel : int
+    (* The notification channel that wakes up this loop. *)
   ; notification_event : Lwt_engine.event (* Watches the channel. *)
   ; jobs : (unit Lwt.t * (exn -> unit)) Lwt_sequence.t
     (* The jobs in flight, with the function that aborts each. *)
@@ -147,7 +149,9 @@ let domain_state : domain_state Lwt_dls.t =
   Lwt_dls.new_key (fun () ->
     let fd, notification_channel = new_notification_channel () in
     let notification_event =
-      try Lwt_engine.on_readable fd (fun _ -> !drain_notifications notification_channel)
+      try
+        Lwt_engine.on_readable fd (fun _ ->
+          !drain_notifications notification_channel)
       with exn ->
         free_notification_channel notification_channel;
         Lwt.reraise exn
@@ -180,20 +184,25 @@ let domain_state : domain_state Lwt_dls.t =
         free_notification_channel notification_channel);
     state)
 
-let retired () =
-  failwith
-    "Lwt_unix: this domain has exited, and its loop can no longer be notified"
-
 let[@inline] self_state () = Lwt_dls.get domain_state
 
 let[@inline] live_state () =
   let state = Lwt_dls.get domain_state in
-  if state.retired then retired () else state
+  if state.retired
+  then
+    failwith
+      "Lwt_unix: this domain has exited, and its loop can no longer be notified";
+  state
 
 let[@inline] self_channel () = (live_state ()).notification_channel
 
-(* For [Lwt_main]; see [domain_state]. *)
+(* Creates this domain's notification channel if it does not exist yet.
+   [Lwt_main] calls it before it registers the drain of exit hooks, so that
+   the drain runs while the channel still exists. *)
 let ensure_channel () = ignore (Lwt_dls.get domain_state)
+
+(* Whether this domain's notification channel has been closed, at the exit of
+   the domain. {!Lwt_preemptive.detach} then runs its function directly. *)
 let notification_channel_closed () = (self_state ()).retired
 
 (* +-----------------------------------------------------------------+
@@ -232,40 +241,9 @@ let with_async_detach f = Lwt.with_value async_method_key (Some Async_detach) f
    | Notifications management                                        |
    +-----------------------------------------------------------------+ *)
 
-(* Informations about a notifier *)
-type notifier =
-  { notify_handler : unit -> unit (* The callback *)
-  ; notify_once : bool
-    (* Whether to remove the notifier after the reception of the first
-       notification *)
-  }
-
-module Notifiers = Map.Make (Int)
-
-(* Process-wide. Creating and stopping a notification must be safe from any
-   thread or domain, like sending one. The table is an immutable map in an
-   atomic. An update builds a new map, installs it with a compare-and-set, and
-   starts again if the table changed meanwhile.
-
-   A mutex would not do. A GC finalizer or an OCaml signal handler can run in
-   the middle of an update, on the same thread, at any allocation or poll
-   point. If it creates a notification, it would lock the mutex a second time.
-   A finalizer that closes a channel does, since closing is a job. Here, the
-   outer update just starts again.
-
-   [last] is the last id handed out. See
-   https://github.com/ocsigen/lwt/issues/277 and
-   https://github.com/ocsigen/lwt/pull/278 for its initial value. *)
-type notifiers = {map : notifier Notifiers.t; last : int}
-
-let notifiers = Atomic.make {map = Notifiers.empty; last = 0x7FFFFFFF - 1000}
-
-(* An id is made of the channel's index and generation, and a local part.
-   [last] is the last local part handed out, on any loop. The local part wraps
-   around, so the next id may still be in use, in which case it is skipped.
-
-   There are [local_count] local parts, 2^47 where OCaml ints have 63 bits, but
-   only 32768 where they have 31. *)
+(* See [lwt_unix_stubs.c] documentation for notification id representation.
+   The [local_count] is the number of different ids that one run of one
+   loop can use. The number is 2^47 for 63 bits OCaml, 32768 for 31 bits OCaml. *)
 let local_count = notification_local_count ()
 
 let rec find_free_local map notification_channel local tries =
@@ -284,7 +262,9 @@ let make_notification ?(once = false) f =
   let rec add () =
     let t = Atomic.get notifiers in
     (* Searches [t] for a free id; [add] starts again if [t] is stale. *)
-    let local = find_free_local t.map notification_channel (t.last + 1) local_count in
+    let local =
+      find_free_local t.map notification_channel (t.last + 1) local_count
+    in
     let id = encode_notification notification_channel local in
     let t' = {map = Notifiers.add id notifier t.map; last = local} in
     if Atomic.compare_and_set notifiers t t' then id else add ()
@@ -299,22 +279,6 @@ let rec stop_notification id =
          (Atomic.compare_and_set notifiers t
             {t with map = Notifiers.remove id t.map})
   then stop_notification id
-
-(* A channel's ids form one range of keys, so the purge splits it out of the
-   map rather than going through the whole table. *)
-let rec purge chan =
-  let first, last = notification_channel_ids chan in
-  let t = Atomic.get notifiers in
-  match Notifiers.find_first_opt (fun id -> id >= first) t.map with
-  | Some (id, _) when id <= last ->
-      let below, _, rest = Notifiers.split first t.map in
-      let _, _, above = Notifiers.split last rest in
-      (* [below] and [above] have no key in common. *)
-      let map = Notifiers.union (fun _ _ _ -> assert false) below above in
-      if not (Atomic.compare_and_set notifiers t {t with map}) then purge chan
-  | _ -> ()
-
-let () = purge_notifiers := purge
 
 let rec set_notification id f =
   let t = Atomic.get notifiers in
@@ -402,8 +366,7 @@ let wait_for_jobs () =
     (Lwt_sequence.fold_l (fun (w, _) l -> w :: l) (self_state ()).jobs [])
 
 let run_job_aux async_method job result =
-  (* Check that the channel is live before starting the job, since the job's
-     completion is notified through it. *)
+  (* Note: [live_state] raises if state is not live *)
   let state = live_state () in
   (* Starts the job. *)
   if start_job job async_method
@@ -576,7 +539,8 @@ let set_blocking ?(set_flags = true) ch blocking =
   check_descriptor ch;
   ch.set_flags <- set_flags;
   let blocking = is_blocking ~blocking ~set_flags ch.fd in
-  (* Forcing a lazy value from two domains at once fails. *)
+  (* Forcing a lazy value from two domains at once fails, so the blocking is
+     forced here. *)
   if ch.shared then ignore (Lazy.force blocking);
   ch.blocking <- blocking
 
@@ -2503,6 +2467,10 @@ let pending_batches : pending_batch Queue.t Lwt_dls.t =
 let wakeup_notification : notification Lwt_dls.t =
   Lwt_dls.new_key (fun () -> make_notification ignore)
 
+(* [wake_pending_notifications ()] wakes the calling domain's notification
+   channel if notifications drained from it have not all been handled yet.
+   {!Lwt_main} calls it before running exit hooks, in case
+   [Stdlib.exit] was called from a notification handler. *)
 let wake_pending_notifications () =
   if not (Queue.is_empty (Lwt_dls.get pending_batches))
   then send_notification (Lwt_dls.get wakeup_notification)
@@ -2648,7 +2616,8 @@ let fork () =
       Lwt_engine.stop_event old.notification_event;
       let fd = reset_notification_channel old.notification_channel in
       let notification_event =
-        Lwt_engine.on_readable fd (fun _ -> !drain_notifications old.notification_channel)
+        Lwt_engine.on_readable fd (fun _ ->
+          !drain_notifications old.notification_channel)
       in
       (* A new record, so that the closures of the jobs cancelled below do not
          update the new count. *)
