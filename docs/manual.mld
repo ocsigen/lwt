@@ -592,6 +592,12 @@ val s' : int Lwt_stream.t = <abstr>
   Note that a mailbox variable can be seen as a pushable stream with a
   limited memory.
 
+{2 Multidomain}
+
+  The multi-domain support for Lwt is experimental. At this stage it is possible to spin up one Lwt loop per domain (i.e., to make one [Lwt_main.run] per domain). Communication between separate Lwt loop is basic; high-level interfaces are work-in-progress.
+
+  More details to come as the multi-domain work advances. Stay tuned.
+
 {1 Running an Lwt program }
 
   An [Lwt] computation you have created will give you something of type
