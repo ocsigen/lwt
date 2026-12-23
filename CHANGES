@@ -103,6 +103,12 @@
     meanwhile.
     (Vincent Balat, Jérôme Vouillon, #1163)
 
+  * Lwt_direct: Lwt_main.run no longer blocks on a promise that a spawned task
+    has already resolved. A task that finished without suspending on a pending
+    promise left the loop nothing to wake up for, so Lwt_main.run slept in
+    Lwt_engine.iter even though its promise was resolved.
+    (TaisonTsukada, #1175)
+
 ===== 6.1.3 =====
 
 ====== Changes ======
