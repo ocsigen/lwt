@@ -1,6 +1,17 @@
 (test
  (name main)
  (package lwt_direct)
+ (modules main test_lwt_direct)
  (build_if
   (>= %{ocaml_version} "5.0"))
  (libraries lwt_direct lwt.unix lwttester))
+
+; Lwt_main.run must not block on a promise that a spawned task already resolved.
+
+(test
+ (name wake_main_loop)
+ (package lwt_direct)
+ (modules wake_main_loop)
+ (build_if
+  (>= %{ocaml_version} "5.0"))
+ (libraries lwt_direct lwt.unix threads))

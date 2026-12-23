@@ -31,9 +31,13 @@ let run_all_tasks () : unit =
   (* In the case where there are no promises ready for wakeup, the scheduler's
      engine will pause until some IO completes. There might never be completed
      IO, depending on the program structure and the state of the world. If this
-     happens and the queue is not empty, we add a [pause] so that the engine has
-     something to wakeup for so that the rest of the queue can be processed. *)
-  if (not (Queue.is_empty !tasks)) && Lwt.paused_count () = 0
+     happens, we add a [pause] so that the engine has something to wakeup for.
+     This is needed both so that the rest of the queue can be processed, and so
+     that promises resolved by the tasks we just ran are polled: we are called
+     from an enter hook, and [Lwt_main.run] decides whether to block only after
+     those hooks have run. *)
+  if
+    (!n_processed > 0 || not (Queue.is_empty !tasks)) && Lwt.paused_count () = 0
   then ignore (Lwt.pause () : unit Lwt.t)
 
 let setup_hooks =
