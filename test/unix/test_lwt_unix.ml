@@ -965,6 +965,17 @@ let getlogin_works =
     | _ -> true
     | exception Unix.Unix_error _ -> false
 
+(* The primary group of the user running the tests may have no entry in the
+   group database, as on ocaml-ci's macOS workers. Unix.getgrgid then raises
+   Not_found, or, since OCaml 5.5 on glibc, Unix_error ENOENT. *)
+let primary_group_exists =
+  if Sys.win32
+  then false
+  else
+    match Unix.getgrgid (Unix.getgid ()) with
+    | _ -> true
+    | exception (Not_found | Unix.Unix_error _) -> false
+
 let lwt_user_tests =
   [ test "getlogin and Unix.getlogin" ~only_if:(fun () -> getlogin_works)
       begin fun () ->
@@ -987,13 +998,13 @@ let lwt_user_tests =
          disagree on it, for example /bin/bash and /bin/sh (#1076). *)
       Lwt.return ({pwuid with pw_shell = ""} = {unix_pwuid with pw_shell = ""})
       end
-  ; test "getgrgid and Unix.getgrgid" ~only_if:(fun () -> not Sys.win32)
+  ; test "getgrgid and Unix.getgrgid" ~only_if:(fun () -> primary_group_exists)
       begin fun () ->
       let group_id = Unix.getgid () in
       let unix_group = Unix.getgrgid group_id in
       Lwt_unix.getgrgid group_id >>= fun group -> Lwt.return (group = unix_group)
       end
-  ; test "getgrnam and Unix.getgrnam" ~only_if:(fun () -> not Sys.win32)
+  ; test "getgrnam and Unix.getgrnam" ~only_if:(fun () -> primary_group_exists)
       begin fun () ->
       let group_id = Unix.getgid () in
       let unix_group = Unix.getgrgid group_id in
