@@ -22,6 +22,7 @@
 #include <caml/fail.h>
 #include <caml/signals.h>
 #include "lwt_unix.h"
+#include "lwt_unix_internal.h"
 
 #if !defined(LWT_ON_WINDOWS)
 
