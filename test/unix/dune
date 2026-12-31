@@ -32,7 +32,8 @@
    notification_exit
    signal_action_raises
    signal_handler_id
-   exit_nested)))
+   exit_nested
+   netdb_roots)))
 
 (executable
  (name dummy)
@@ -298,3 +299,11 @@
  (package lwt)
  (modules exit_nested)
  (libraries lwt.unix threads))
+
+; The getproto* and getserv* jobs leave no local root behind for the GC.
+
+(test
+ (name netdb_roots)
+ (package lwt)
+ (modules netdb_roots)
+ (libraries lwt.unix))

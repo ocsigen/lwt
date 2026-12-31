@@ -224,7 +224,7 @@ static void protoent_free(struct protoent *p)
     CAMLprim value lwt_unix_##FUNC##_job(ARGS_VAL)                       \
     {                                                                    \
         INIT;                                                            \
-        return lwt_unix_alloc_job(&(job->job));                          \
+        CAMLreturn(lwt_unix_alloc_job(&(job->job)));                     \
     }
 
 #endif /* defined(HAVE_NETDB_REENTRANT) */
